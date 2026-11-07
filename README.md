@@ -77,5 +77,5 @@ python3 tools/parity_dev.py              # end to end vs audio-separator outputs
 | `tools/` | reference export, parity and GEMM probes |
 | `third_party/metal-cpp` | Apple metal-cpp (macOS 27.0.1), Apache-2.0 |
 
-Weights: [`kim-vocals-20261107`](https://pub-06296f388be24ad49bd4b3555598523b.r2.dev/kim-vocals-20261107/MANIFEST.json)
-on Cloudflare R2 (model MIT, Kimberley Jensen; digests in `MANIFEST.json`).
+Weights: [`kim-vocals-20261107`](https://pub-06296f388be24ad49bd4b3555598523b.r2.dev/kim-vocals-20261107/release.json)
+on Cloudflare R2 (model MIT, Kimberley Jensen; digests in `release.json`).

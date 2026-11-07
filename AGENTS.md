@@ -13,7 +13,7 @@ measurements and rejected experiments: `HANDOFF.md`.
 | What | Where |
 |---|---|
 | Code | `~/works/repos/melband-metal`, `matchbox::github/Fornace/melband-metal` |
-| Release (binary, metallib, weights, licences, MANIFEST) | R2 `fornace-models/kim-vocals-20261107/`, public `https://pub-06296f388be24ad49bd4b3555598523b.r2.dev/kim-vocals-20261107/` |
+| Release (binary, metallib, weights, licences, release.json) | R2 `fornace-models/kim-vocals-20261107/`, public `https://pub-06296f388be24ad49bd4b3555598523b.r2.dev/kim-vocals-20261107/` |
 | Local install | `~/Models/kim-vocals-current` via `~/works/repos/mac-models/install.sh kim-vocals` |
 | Release staging copy | `~/works/artifacts/fornace-audio-releases/kim-vocals-20261107` |
 | Source checkpoint | UVR public `vocals_mel_band_roformer.ckpt`, SHA-256 87201f4d…7559e (audio-separator 0.48.0) |
