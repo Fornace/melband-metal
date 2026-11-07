@@ -112,3 +112,13 @@ Order (gain per effort):
 2. kim: W8A8 int8 GEMMs (rmsnorm emits int8 + per-row scale for QKV/FF1/mask-in; tanh outputs fixed scale 1/127;
    GELU and attention outputs block-scaled along K), norm fusion, gates into QKV, int8 QK attention.
 3. Both: ANE (Core AI) for a slice of work in parallel with the GPU if the GPU path stalls short of the goal.
+- 2026-11-07 RE-USE: 16-row Mamba blocks (13 KB threadgroup memory) beat 32 rows (229 vs 255 ms per chunk: occupancy
+  matters more than weight traffic); fast softplus -4 ms. Chunk ~300 ms: scan ~110 ms (16 exp2 + 4 FMA per state,
+  ~87% of the measured ALU floor), other Mamba ~115, LN combine 41 (fp16 P overflows like y; bf16 not tried; the
+  pass is not traffic-bound: fp16 P saved 1 ms), conv3x3 34, IN ~22, DFTs 12. Per audio minute: 1.8 s (no overlap),
+  ~2.0 (hop 0.9), ~3.6 (hop 0.5).
+- Limits with every remaining lever (estimates from the measurements above): kim ~100 ms per chunk = ~0.63 s/min
+  (int8 helps little: QKV/FF1 have K=384 where int8 66 TOP/s ~ fp16 61; only FF2/mask (K=1536) gain, ~8% of kim);
+  RE-USE >= ~1.3 s/min with an fp32 scan. Neither goal (kim 0.21, RE-USE < 0.77) is reachable with these exact
+  models on the M5 Max. Route that can: a distilled student (one network doing separation + restoration, trained on
+  kim -> RE-USE outputs generated with these ports), needs GPU training and the owner's listening gate.
