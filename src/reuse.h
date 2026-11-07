@@ -27,7 +27,7 @@ private:
     void run_norm(const Buf &x, bool half_t, const RuStatsP &sp, const Norm &n);
     void run_dense(const Dense &d, const Buf &in, Buf *outs, uint32_t H, uint32_t W, uint32_t Wp);
     Gpu &g_;
-    Buf win_, tw_;
+    Buf win_, tw_, bfwd_, binv_, specx_;
     Buf c1w_, c1b_, c2w_, c2b_;
     Norm c1n_, c2n_;
     Dense enc_;

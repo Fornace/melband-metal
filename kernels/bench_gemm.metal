@@ -101,3 +101,5 @@ template [[host_name("probe_fp4_64x128_4")]] kernel void probe_t<metal_fp4_e2m1_
 template [[host_name("probe_h_i4_64x128_4")]] kernel void probe_t<half, int4b_format, half, 64, 128, 4>(device uchar *, device uchar *, device uchar *, constant GemmP &, uint2);
 template [[host_name("probe_i8h_64x128_4")]] kernel void probe_t<int8_t, int8_t, int32_t, 64, 128, 4>(device uchar *, device uchar *, device uchar *, constant GemmP &, uint2);
 template [[host_name("probe_hh_64x128_4")]] kernel void probe_t<half, half, half, 64, 128, 4>(device uchar *, device uchar *, device uchar *, constant GemmP &, uint2);
+template [[host_name("probe_ff_64x128_4")]] kernel void probe_t<float, float, float, 64, 128, 4>(device uchar *, device uchar *, device uchar *, constant GemmP &, uint2);
+template [[host_name("probe_ff_64x64_4")]] kernel void probe_t<float, float, float, 64, 64, 4>(device uchar *, device uchar *, device uchar *, constant GemmP &, uint2);

@@ -1528,3 +1528,51 @@ kernel void ru_mamba6(device float *x [[buffer(0)]], device const uchar *wts [[b
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     }
 }
+
+// ---------------------------------------------------------------- STFT / iSTFT as fp32 GEMMs against DFT bases
+kernel void ru_frames(device const float *audio [[buffer(0)]], device const float *win [[buffer(1)]], device float *fr [[buffer(2)]],
+                      constant RuStftP &p [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint k = gid.x, t = gid.y;
+    if (k >= RU_NFFT || t >= p.frames) return;
+    int n = int(t) * RU_HOP - RU_NFFT / 2 + int(k);
+    if (n < 0) n = -n;
+    if (n >= int(p.len)) n = 2 * (int(p.len) - 1) - n;
+    fr[ulong(t) * RU_NFFT + k] = audio[n] * win[k];
+}
+kernel void ru_gemm_f32(device float *A [[buffer(0)]], device float *B [[buffer(1)]], device float *C [[buffer(2)]],
+                        constant GemmP &p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]]) {
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(p.K, p.M), array<int32_t, 2>{1, int(p.lda)});
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tB(B, dextents<int32_t, 2>(p.N, p.K), array<int32_t, 2>{1, int(p.ldb)});
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tC(C, dextents<int32_t, 2>(p.N, p.M), array<int32_t, 2>{1, int(p.ldc)});
+    constexpr auto d = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent));
+    matmul2d<d, execution_simdgroups<4>> op;
+    auto mA = tA.slice(0, int(tg.y) * 64); auto mB = tB.slice(int(tg.x) * 64, 0); auto mC = tC.slice(int(tg.x) * 64, int(tg.y) * 64);
+    op.run(mA, mB, mC);
+}
+// spectrum [frames][2F] (re, im) -> features (log1p |X|, angle X)
+kernel void ru_magpha(device const float2 *X [[buffer(0)]], device float2 *feat [[buffer(1)]], constant RuStftP &p [[buffer(2)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    const uint f = gid.x, t = gid.y;
+    if (f >= RU_F || t >= p.frames) return;
+    const float2 z = X[ulong(t) * RU_F + f];
+    feat[t * p.W + f] = float2(log1p_acc(precise::sqrt(z.x * z.x + z.y * z.y)), precise::atan2(z.y, z.x));
+}
+// sweep guard + expm1(relu(amp)) + polar -> spectrum [frames][2F]
+kernel void ru_spec(device const float *amp [[buffer(0)]], device const float *pha [[buffer(1)]], device float2 *X [[buffer(2)]],
+                    constant RuOutP &p [[buffer(3)]], uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint zc[8];
+    uint zeros = 0;
+    for (uint k = tid; k < RU_F; k += 256) zeros += amp[ulong(t) * RU_F + k] <= 0.0f ? 1u : 0u;
+    zeros = simd_sum(zeros);
+    if (lane == 0) zc[sg] = zeros;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint tot = 0;
+    for (uint i = 0; i < 8; ++i) tot += zc[i];
+    const bool kill = float(tot) / float(RU_F) > 0.5f;
+    for (uint k = tid; k < RU_F; k += 256) {
+        const float a = kill ? 0.0f : amp[ulong(t) * RU_F + k];
+        const float m = expm1_acc(max(a, 0.0f)), ph = pha[ulong(t) * RU_F + k];
+        X[ulong(t) * RU_F + k] = float2(m * precise::cos(ph), m * precise::sin(ph));
+    }
+}

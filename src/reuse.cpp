@@ -49,6 +49,19 @@ ReUse::ReUse(Gpu &g, const std::string &path) : g_(g) {
         tw_.as<float>()[2 * k] = float(std::cos(2.0 * M_PI * k / RU_NFFT));
         tw_.as<float>()[2 * k + 1] = float(-std::sin(2.0 * M_PI * k / RU_NFFT));
     }
+    // DFT bases (double, rounded once): forward [k][2f] = (cos, -sin)(2 pi f k / N); inverse [2f + c][n] = c2r weight
+    // (1, 2, ..., 2, 1)/N times (cos, -sin)(2 pi f n / N) times the window (imaginary DC and Nyquist rows zero)
+    bfwd_ = g.alloc(size_t(RU_NFFT) * 2 * RU_F * 4);
+    binv_ = g.alloc(size_t(2) * RU_F * RU_NFFT * 4);
+    for (int k = 0; k < RU_NFFT; ++k)
+        for (int f = 0; f < RU_F; ++f) {
+            const double a = 2.0 * M_PI * double((long(f) * k) % RU_NFFT) / RU_NFFT;
+            bfwd_.as<float>()[size_t(k) * 2 * RU_F + 2 * f] = float(std::cos(a));
+            bfwd_.as<float>()[size_t(k) * 2 * RU_F + 2 * f + 1] = float(-std::sin(a));
+            const double wf = (f == 0 || f == RU_F - 1) ? 1.0 : 2.0, wk = 0.5 - 0.5 * std::cos(2.0 * M_PI * k / RU_NFFT);
+            binv_.as<float>()[size_t(2 * f) * RU_NFFT + k] = float(wf * std::cos(a) / RU_NFFT * wk);
+            binv_.as<float>()[size_t(2 * f + 1) * RU_NFFT + k] = (f == 0 || f == RU_F - 1) ? 0.0f : float(-wf * std::sin(a) / RU_NFFT * wk);
+        }
     c1w_ = f32buf("dense_encoder.dense_conv_1.0.weight", RU_C * 2);
     c1b_ = f32buf("dense_encoder.dense_conv_1.0.bias", RU_C);
     c1n_ = norm("dense_encoder.dense_conv_1");
@@ -142,6 +155,7 @@ ReUse::ReUse(Gpu &g, const std::string &path) : g_(g) {
     amp = g.alloc(size_t(kMaxFrames) * RU_F * 4);
     pha = g.alloc(size_t(kMaxFrames) * RU_F * 4);
     frames_buf_ = g.alloc(size_t(kMaxFrames) * RU_NFFT * 4);
+    specx_ = g.alloc(size_t(kMaxFrames + 64) * 2 * RU_F * 4);
     audio_out = g.alloc(size_t(kChunk) * 4);
     part_ = g.alloc(size_t(cdiv(4 * kT2, kRowsPerGroup) + 8) * RU_C * 16);
     ss_ = g.alloc(RU_C * 8);
@@ -193,7 +207,19 @@ double ReUse::forward(const float *in, uint32_t len, std::vector<float> &out, co
     double gpu_s = 0;
     auto stage = [&](const char *name) { if (!tap) { g_.barrier(); return; } gpu_s += g_.end_wait(); tap(name); g_.begin(); };
     g_.begin();
-    g_.dispatch("ru_stft", {staging, win_, tw_, feat}, RuStftP{len, frames, W}, MTL::Size(frames, 1, 1), MTL::Size(256, 1, 1));
+    // forward STFT stays a direct fp32 DFT: the GEMM version (matmul2d fp32 runs at reduced internal precision,
+    // magnitude 67 dB vs 121 dB) flips more phase features and costs 4 dB end to end
+    static const bool gemm_stft = getenv("RU_GEMM_STFT") != nullptr;
+    static const bool direct_dft = getenv("RU_DIRECT_DFT") != nullptr;
+    if (!gemm_stft) g_.dispatch("ru_stft", {staging, win_, tw_, feat}, RuStftP{len, frames, W}, MTL::Size(frames, 1, 1), MTL::Size(256, 1, 1));
+    else {
+        g_.dispatch("ru_frames", {staging, win_, frames_buf_}, RuStftP{len, frames, W}, MTL::Size(cdiv(RU_NFFT, 64), frames, 1), MTL::Size(64, 1, 1));
+        g_.barrier();
+        g_.dispatch("ru_gemm_f32", {frames_buf_, bfwd_, specx_}, GemmP{frames, 2 * RU_F, RU_NFFT, RU_NFFT, 2 * RU_F, 2 * RU_F, 0, 0, 0, 0},
+                    MTL::Size(cdiv(2 * RU_F, 64), cdiv(frames, 64), 1), MTL::Size(128, 1, 1));
+        g_.barrier();
+        g_.dispatch("ru_magpha", {specx_, feat}, RuStftP{len, frames, W}, MTL::Size(cdiv(RU_F, 64), frames, 1), MTL::Size(64, 1, 1));
+    }
     stage("stft");
     g_.dispatch("ru_conv1", {feat, c1w_, c1b_, map_in_}, RuMapP{H, W, kWp, kHalo}, MTL::Size(1, cdiv(H * W, 4), 1), MTL::Size(64, 4, 1));
     g_.barrier();
@@ -256,7 +282,13 @@ double ReUse::forward(const float *in, uint32_t len, std::vector<float> &out, co
         g_.barrier();
     }
     stage("heads");
-    g_.dispatch("ru_istft_frames", {amp, pha, win_, tw_, frames_buf_}, RuOutP{frames, RU_F, 0, len_out}, MTL::Size(frames, 1, 1), MTL::Size(256, 1, 1));
+    if (direct_dft) g_.dispatch("ru_istft_frames", {amp, pha, win_, tw_, frames_buf_}, RuOutP{frames, RU_F, 0, len_out}, MTL::Size(frames, 1, 1), MTL::Size(256, 1, 1));
+    else {
+        g_.dispatch("ru_spec", {amp, pha, specx_}, RuOutP{frames, RU_F, 0, len_out}, MTL::Size(frames, 1, 1), MTL::Size(256, 1, 1));
+        g_.barrier();
+        g_.dispatch("ru_gemm_f32", {specx_, binv_, frames_buf_}, GemmP{frames, RU_NFFT, 2 * RU_F, 2 * RU_F, RU_NFFT, RU_NFFT, 0, 0, 0, 0},
+                    MTL::Size(cdiv(RU_NFFT, 64), cdiv(frames, 64), 1), MTL::Size(128, 1, 1));
+    }
     g_.barrier();
     g_.dispatch("ru_ola", {frames_buf_, win_, audio_out}, RuOutP{frames, RU_F, 0, len_out}, MTL::Size(cdiv(len_out, 256), 1, 1), MTL::Size(256, 1, 1));
     gpu_s += g_.end_wait();
