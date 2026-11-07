@@ -160,6 +160,26 @@ template [[host_name("rmsnorm_h")]] kernel void rmsnorm<0>(device float *, devic
 template [[host_name("rmsnorm_f")]] kernel void rmsnorm<1>(device float *, device const float *, device half *, constant NormP &, uint, uint, uint);
 template [[host_name("rmsnorm_fh")]] kernel void rmsnorm<2>(device float *, device const float *, device half *, constant NormP &, uint, uint, uint);
 
+
+// transformer output norm fused with the next transformer's input norm:
+// x = norm(x) * g_out (fp32, in place); y = norm(x) * g_next (fp16)
+kernel void rmsnorm_chain(device float *x [[buffer(0)]], device const float *g_out [[buffer(1)]], device const float *g_next [[buffer(2)]],
+                          device half *y [[buffer(3)]], constant NormP &p [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
+                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = tg * 4 + sg;
+    if (row >= p.rows) return;
+    device float4 *xr = (device float4 *)(x + ulong(row) * MB_DIM);
+    float4 v[3];
+    float ss = 0.0f;
+    for (uint i = 0; i < 3; ++i) { v[i] = xr[lane + 32 * i]; ss += dot(v[i], v[i]); }
+    const float inv = 1.0f / max(sqrt(simd_sum(ss)), p.eps);
+    device const float4 *go = (device const float4 *)g_out, *gn = (device const float4 *)g_next;
+    float ss2 = 0.0f;
+    for (uint i = 0; i < 3; ++i) { v[i] = v[i] * inv * go[lane + 32 * i]; xr[lane + 32 * i] = v[i]; ss2 += dot(v[i], v[i]); }
+    const float inv2 = 1.0f / max(sqrt(simd_sum(ss2)), p.eps);
+    for (uint i = 0; i < 3; ++i) ((device half4 *)(y + ulong(row) * MB_DIM))[lane + 32 * i] = half4(v[i] * inv2 * gn[lane + 32 * i]);
+}
+
 // gates[row][h] = sigmoid(xn[row] . Wg[h] + bg[h])
 kernel void gates(device const half *xn [[buffer(0)]], device const float *wg [[buffer(1)]], device const float *bg [[buffer(2)]],
                   device float *out [[buffer(3)]], constant GateP &p [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
@@ -325,6 +345,7 @@ static inline half2 rot_pair(half2 v, float2 cs) {
     return half2(half(a * cs.x - b * cs.y), half(b * cs.x + a * cs.y));
 }
 
+template <int TAG, int WM>
 kernel void attention(device const half *qkv [[buffer(0)]], device const float *gate [[buffer(1)]],
                       device const float2 *rope [[buffer(2)]], device half *out [[buffer(3)]],
                       constant AttnP &p [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
@@ -335,7 +356,7 @@ kernel void attention(device const half *qkv [[buffer(0)]], device const float *
     const uint head = tg.y, seq = tg.z;
     const int L = int(p.seq_len);
     const ulong base_row = ulong(seq) * p.seq_base_stride;
-    const int q_i = int(tg.x) * (AT_WM * 16) + int(sg) * 16 + fc.y;
+    const int q_i = int(tg.x) * (WM * 16) + int(sg) * 16 + fc.y;
 
     half qf[4][8];
     #pragma clang loop unroll(full)
@@ -366,21 +387,15 @@ kernel void attention(device const half *qkv [[buffer(0)]], device const float *
 
     for (int k0 = 0; k0 < L; k0 += 32) {
         // stage 32 keys (rotated) and values: 128 threads x 16 halves each
-        {
-            const ushort row = tid >> 2, col = (tid & 3) * 16;
+        for (ushort e = tid; e < 256; e += WM * 32) {   // 32 keys x 8 groups of 8 dims
+            const ushort row = e >> 3, col = (e & 7) * 8;
             const int ki = min(k0 + int(row), L - 1);
             device const half *src = qkv + (base_row + ulong(ki) * p.seq_stride_rows) * 1536 + head * 64 + col;
             device const float2 *cs = rope + ki * 32 + (col >> 1);
-            #pragma clang loop unroll(full)
-            for (ushort q = 0; q < 2; ++q) {
-                half4 a = *(device const half4 *)(src + 512 + q * 8), b = *(device const half4 *)(src + 512 + q * 8 + 4);
-                const half2 r0 = rot_pair(a.xy, cs[q * 4 + 0]), r1 = rot_pair(a.zw, cs[q * 4 + 1]);
-                const half2 r2 = rot_pair(b.xy, cs[q * 4 + 2]), r3 = rot_pair(b.zw, cs[q * 4 + 3]);
-                *(threadgroup half4 *)(Ks + row * LDK + col + q * 8) = half4(r0, r1);
-                *(threadgroup half4 *)(Ks + row * LDK + col + q * 8 + 4) = half4(r2, r3);
-            }
+            const half4 a = *(device const half4 *)(src + 512), b = *(device const half4 *)(src + 512 + 4);
+            *(threadgroup half4 *)(Ks + row * LDK + col) = half4(rot_pair(a.xy, cs[0]), rot_pair(a.zw, cs[1]));
+            *(threadgroup half4 *)(Ks + row * LDK + col + 4) = half4(rot_pair(b.xy, cs[2]), rot_pair(b.zw, cs[3]));
             *(threadgroup uint4 *)(Vs + row * LDK + col) = *(device const uint4 *)(src + 1024);
-            *(threadgroup uint4 *)(Vs + row * LDK + col + 8) = *(device const uint4 *)(src + 1024 + 8);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto ca = op_qk.get_left_input_cooperative_tensor<half, half, float>();
@@ -472,6 +487,10 @@ kernel void attention(device const half *qkv [[buffer(0)]], device const float *
             }
     }
 }
+
+template [[host_name("attention")]] kernel void attention<0, 4>(device const half *, device const float *, device const float2 *, device half *, constant AttnP &, uint3, ushort, ushort, ushort);
+template [[host_name("attention_w8")]] kernel void attention<0, 8>(device const half *, device const float *, device const float2 *, device half *, constant AttnP &, uint3, ushort, ushort, ushort);
+template [[host_name("attention_freq")]] kernel void attention<1, 4>(device const half *, device const float *, device const float2 *, device half *, constant AttnP &, uint3, ushort, ushort, ushort);
 
 // ---------------------------------------------------------------- masks: GLU, average over bands, apply to the STFT
 // ftab[f] = up to 2 entries (a column of band output for freq k at s=0 re, band din); P [frames][total_out]

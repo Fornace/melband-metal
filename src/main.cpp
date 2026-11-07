@@ -100,15 +100,17 @@ static int cmd_profile(const Args &a) {
     const uint32_t len = uint32_t(taps.get("input").shape[1]);
     std::vector<float> out;
     for (int i = 0; i < 2; ++i) kim.forward(taps.f32("input"), len, out);
-    double plain = 0;
-    for (int i = 0; i < 3; ++i) plain += kim.forward(taps.f32("input"), len, out);
+    std::vector<double> ts;
+    for (int i = 0; i < 10; ++i) ts.push_back(kim.forward(taps.f32("input"), len, out));
+    std::sort(ts.begin(), ts.end());
+    const double plain = 3 * ts[5];
     g.profile = true;
     kim.forward(taps.f32("input"), len, out);
     double tot = 0;
     std::vector<std::pair<double, std::string>> v;
     for (auto &kv : g.prof) { v.push_back({kv.second.second, kv.first}); tot += kv.second.second; }
     std::sort(v.rbegin(), v.rend());
-    printf("one chunk, plain forward %.1f ms (mean of 3); per-dispatch commits sum %.1f ms\n", plain / 3 * 1e3, tot * 1e3);
+    printf("one chunk, plain forward min %.1f median %.1f ms (10 runs); per-dispatch commits sum %.1f ms\n", ts[0] * 1e3, ts[5] * 1e3, tot * 1e3);
     for (auto &e : v) printf("  %-16s %4d calls %8.2f ms  %5.1f%%\n", e.second.c_str(), g.prof[e.second].first, e.first * 1e3, 100 * e.first / tot);
     return 0;
 }
