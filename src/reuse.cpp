@@ -209,7 +209,7 @@ double ReUse::forward(const float *in, uint32_t len, std::vector<float> &out, co
             const RuMambaP mp = m == 0 ? RuMambaP{T2, F2, 1, F2, rflags} : RuMambaP{F2, 1, F2, T2, rflags};
             static const bool v1 = getenv("RU_MAMBA_V1") != nullptr;
             if (v1) g_.dispatch("ru_mamba", {trunk, mamba_w_[blk][m], P_}, mp, MTL::Size(mp.nseq, 2, 1), MTL::Size(256, 1, 1));
-            else g_.dispatch(getenv("RU_MAMBA_V2") ? "ru_mamba2" : (getenv("RU_HALF_SCAN") ? "ru_mamba4" : "ru_mamba3"), {trunk, mamba_w_[blk][m], P_, zs_}, mp, MTL::Size(mp.nseq, 2, 1), MTL::Size(256, 1, 1));
+            else g_.dispatch(getenv("RU_MAMBA_V2") ? "ru_mamba2" : (getenv("RU_HALF_SCAN") ? "ru_mamba4" : (getenv("RU_MAMBA_K") ? getenv("RU_MAMBA_K") : "ru_mamba3_r16")), {trunk, mamba_w_[blk][m], P_, zs_}, mp, MTL::Size(mp.nseq, 2, 1), MTL::Size(256, 1, 1));
             g_.barrier();
             if (v1) g_.dispatch("ru_ln_combine", {trunk, P_, wxs_[blk][m], bop_[blk][m], lnw_[blk][m], lnb_[blk][m]}, mp,
                                 MTL::Size(cdiv(rows, 8), 1, 1), MTL::Size(256, 1, 1));
