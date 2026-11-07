@@ -98,6 +98,9 @@ ReUse::ReUse(Gpu &g, const std::string &path) : g_(g) {
             Buf xt = g.alloc(64 * 64 * 4);
             for (int n = 0; n < 64; ++n) for (int k = 0; k < 64; ++k) xt.as<float>()[k * 64 + n] = xs.as<float>()[n * 64 + k];
             wxsT_[blk][m] = xt;
+            Buf xth = g.alloc(64 * 64 * 2);
+            for (int i2 = 0; i2 < 64 * 64; ++i2) xth.as<uint16_t>()[i2] = f2h(xt.as<float>()[i2]);
+            wxsTh_[blk][m] = xth;
             bop_[blk][m] = f32buf(pre + ".output_proj.bias", 64);
             lnw_[blk][m] = f32buf(pre + ".norm.weight", 64);
             lnb_[blk][m] = f32buf(pre + ".norm.bias", 64);
@@ -207,14 +210,24 @@ double ReUse::forward(const float *in, uint32_t len, std::vector<float> &out, co
         for (int m = 0; m < 2; ++m) {
             static const u32 rflags = getenv("RU_SKIP") ? u32(atoi(getenv("RU_SKIP"))) : 0u;
             const RuMambaP mp = m == 0 ? RuMambaP{T2, F2, 1, F2, rflags} : RuMambaP{F2, 1, F2, T2, rflags};
+            static const bool fused = getenv("RU_MAMBA_SPLIT") == nullptr;
+            if (fused) {
+                g_.dispatch("ru_mamba5", {trunk, mamba_w_[blk][m], P_, wxsTh_[blk][m], bop_[blk][m], lnw_[blk][m], lnb_[blk][m]}, mp,
+                            MTL::Size(mp.nseq, 1, 1), MTL::Size(256, 1, 1));
+                g_.barrier();
+                if (blk == 0 && m == 0) stage("b0.time");
+                continue;
+            }
             static const bool v1 = getenv("RU_MAMBA_V1") != nullptr;
             if (v1) g_.dispatch("ru_mamba", {trunk, mamba_w_[blk][m], P_}, mp, MTL::Size(mp.nseq, 2, 1), MTL::Size(256, 1, 1));
             else g_.dispatch(getenv("RU_MAMBA_V2") ? "ru_mamba2" : (getenv("RU_HALF_SCAN") ? "ru_mamba4" : (getenv("RU_MAMBA_K") ? getenv("RU_MAMBA_K") : "ru_mamba3_r16")), {trunk, mamba_w_[blk][m], P_, zs_}, mp, MTL::Size(mp.nseq, 2, 1), MTL::Size(256, 1, 1));
             g_.barrier();
             if (v1) g_.dispatch("ru_ln_combine", {trunk, P_, wxs_[blk][m], bop_[blk][m], lnw_[blk][m], lnb_[blk][m]}, mp,
                                 MTL::Size(cdiv(rows, 8), 1, 1), MTL::Size(256, 1, 1));
-            else g_.dispatch("ru_ln_combine2", {trunk, P_, wxsT_[blk][m], bop_[blk][m], lnw_[blk][m], lnb_[blk][m]}, mp,
-                             MTL::Size(cdiv(rows, 8), 1, 1), MTL::Size(256, 1, 1));
+            else if (getenv("RU_LN2")) g_.dispatch("ru_ln_combine2", {trunk, P_, wxsT_[blk][m], bop_[blk][m], lnw_[blk][m], lnb_[blk][m]}, mp,
+                                                MTL::Size(cdiv(rows, 8), 1, 1), MTL::Size(256, 1, 1));
+            else g_.dispatch("ru_ln_mm", {trunk, P_, wxsTh_[blk][m], bop_[blk][m], lnw_[blk][m], lnb_[blk][m]}, mp,
+                             MTL::Size(cdiv(rows, 64), 1, 1), MTL::Size(128, 1, 1));
             g_.barrier();
             if (blk == 0 && m == 0) stage("b0.time");
         }

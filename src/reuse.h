@@ -32,7 +32,7 @@ private:
     Norm c1n_, c2n_;
     Dense enc_;
     Buf mamba_w_[30][2];                                         // [block][time, freq]: fw block then bw block
-    Buf wxs_[30][2], wxsT_[30][2], bop_[30][2], lnw_[30][2], lnb_[30][2];
+    Buf wxs_[30][2], wxsT_[30][2], wxsTh_[30][2], bop_[30][2], lnw_[30][2], lnb_[30][2];
     Buf zs_;
     Decoder mag_, pha_;
     uint32_t last_H_ = 0;
