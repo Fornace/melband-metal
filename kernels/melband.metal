@@ -319,6 +319,52 @@ template [[host_name("gemm_half_ls")]] kernel void gemm_h_ls<EPI_HALF>(device ha
 template [[host_name("gemm_gelu_ls")]] kernel void gemm_h_ls<EPI_GELU>(device half *, device half *, device half *, device const float *, device const GroupEntry *, constant GemmP &, uint3);
 template [[host_name("gemm_tanh_ls")]] kernel void gemm_h_ls<EPI_TANH>(device half *, device half *, device half *, device const float *, device const GroupEntry *, constant GemmP &, uint3);
 
+
+// GEMM epilogues with a library-loaded bias (row-broadcast view, stride 0) so the per-element loop has no index math
+template <int EPI>
+kernel void gemm_bl(device half *A [[buffer(0)]], device half *B [[buffer(1)]], device void *Cv [[buffer(2)]],
+                    device float *bias [[buffer(3)]], device const GroupEntry *groups [[buffer(4)]],
+                    constant GemmP &p [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]]) {
+    const GroupEntry ge = groups[tg.z];
+    const int N = int(ge.N), c0 = int(tg.x) * 128, r0 = int(tg.y) * 64;
+    if (c0 >= N) return;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A + ge.a_off, dextents<int32_t, 2>(p.K, p.M), array<int32_t, 2>{1, int(p.lda)});
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tB(B + ge.b_off, dextents<int32_t, 2>(N, p.K), array<int32_t, 2>{1, int(ge.ldb)});
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tBias(bias + ge.bias_off, dextents<int32_t, 2>(N, p.M), array<int32_t, 2>{1, 0});
+    constexpr auto d = matmul2d_descriptor(64, 128, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<d, execution_simdgroups<4>> op;
+    auto mA = tA.slice(0, r0);
+    auto mB = tB.slice(c0, 0);
+    auto mBias = tBias.slice(c0, r0);
+    auto cT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+    if (EPI == EPI_RESID) {
+        tensor<device float, dextents<int32_t, 2>, tensor_inline> tC((device float *)Cv + ge.c_off, dextents<int32_t, 2>(N, p.M), array<int32_t, 2>{1, int(ge.ldc)});
+        auto mC = tC.slice(c0, r0);
+        auto bT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+        cT.load(mC);
+        bT.load(mBias);
+        #pragma unroll
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) cT[i] += bT[i];
+        op.run(mA, mB, cT);
+        cT.store(mC);
+    } else {
+        cT.load(mBias);
+        op.run(mA, mB, cT);
+        tensor<device half, dextents<int32_t, 2>, tensor_inline> tC((device half *)Cv + ge.c_off, dextents<int32_t, 2>(N, p.M), array<int32_t, 2>{1, int(ge.ldc)});
+        auto mC = tC.slice(c0, r0);
+        auto hT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), half>();
+        #pragma unroll
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            const float v = cT[i];
+            hT[i] = half(EPI == EPI_GELU ? 0.5f * v * (1.0f + erf_as(v * 0.70710678118654752f)) : precise::tanh(v));
+        }
+        hT.store(mC);
+    }
+}
+template [[host_name("gemm_gelu_bl")]] kernel void gemm_bl<EPI_GELU>(device half *, device half *, device void *, device float *, device const GroupEntry *, constant GemmP &, uint3);
+template [[host_name("gemm_tanh_bl")]] kernel void gemm_bl<EPI_TANH>(device half *, device half *, device void *, device float *, device const GroupEntry *, constant GemmP &, uint3);
+template [[host_name("gemm_resid_bias_bl")]] kernel void gemm_bl<EPI_RESID>(device half *, device half *, device void *, device float *, device const GroupEntry *, constant GemmP &, uint3);
+
 // ---------------------------------------------------------------- attention: rotary + flash softmax + head gates
 // Fragment layout of a 16x32 matmul2d destination on one simdgroup (validated in search-replay h3-attention-768):
 // element i = f*8 + r*4 + j sits at row fm + r*8, column fn + f*16 + j.
@@ -345,8 +391,9 @@ static inline half2 rot_pair(half2 v, float2 cs) {
     return half2(half(a * cs.x - b * cs.y), half(b * cs.x + a * cs.y));
 }
 
+#define QKV_LD 1544
 template <int TAG, int WM>
-kernel void attention(device const half *qkv [[buffer(0)]], device const float *gate [[buffer(1)]],
+kernel void attention(device const half *qkv [[buffer(0)]], device const float *bg [[buffer(1)]],
                       device const float2 *rope [[buffer(2)]], device half *out [[buffer(3)]],
                       constant AttnP &p [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]],
@@ -362,7 +409,7 @@ kernel void attention(device const half *qkv [[buffer(0)]], device const float *
     #pragma clang loop unroll(full)
     for (ushort r = 0; r < 2; ++r) {
         const int qi = min(q_i + r * 8, L - 1);
-        device const half *src = qkv + (base_row + ulong(qi) * p.seq_stride_rows) * 1536 + head * 64 + fc.x;
+        device const half *src = qkv + (base_row + ulong(qi) * p.seq_stride_rows) * QKV_LD + head * 64 + fc.x;
         device const float2 *cs = rope + qi * 32;
         #pragma clang loop unroll(full)
         for (ushort id = 0; id < 4; ++id) {
@@ -390,7 +437,7 @@ kernel void attention(device const half *qkv [[buffer(0)]], device const float *
         for (ushort e = tid; e < 256; e += WM * 32) {   // 32 keys x 8 groups of 8 dims
             const ushort row = e >> 3, col = (e & 7) * 8;
             const int ki = min(k0 + int(row), L - 1);
-            device const half *src = qkv + (base_row + ulong(ki) * p.seq_stride_rows) * 1536 + head * 64 + col;
+            device const half *src = qkv + (base_row + ulong(ki) * p.seq_stride_rows) * QKV_LD + head * 64 + col;
             device const float2 *cs = rope + ki * 32 + (col >> 1);
             const half4 a = *(device const half4 *)(src + 512), b = *(device const half4 *)(src + 512 + 4);
             *(threadgroup half4 *)(Ks + row * LDK + col) = half4(rot_pair(a.xy, cs[0]), rot_pair(a.zw, cs[1]));
@@ -476,7 +523,8 @@ kernel void attention(device const half *qkv [[buffer(0)]], device const float *
         const int qi = q_i + r * 8;
         if (qi >= L) continue;
         const ulong row = base_row + ulong(qi) * p.seq_stride_rows;
-        const float sc = gate[row * MB_HEADS + head] / lrow[r];
+        const float gl = float(qkv[row * QKV_LD + 1536 + head]) + bg[head];
+        const float sc = 1.0f / ((1.0f + exp(-gl)) * lrow[r]);
         device half *dst = out + row * MB_INNER + head * 64 + fc.x;
         #pragma clang loop unroll(full)
         for (ushort d = 0; d < 2; ++d)
