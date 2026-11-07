@@ -1,0 +1,41 @@
+CXX       := clang++
+METALCPP  ?= $(HOME)/works/reference/metal-cpp-macOS27.0.1
+CXXFLAGS  ?= -std=c++20 -O3 -Wall -Wextra -Wno-unused-parameter
+CPPFLAGS  := -isystem $(METALCPP) -Isrc
+LDLIBS    := -framework Metal -framework Foundation -framework QuartzCore -framework Accelerate
+METAL     := xcrun -sdk macosx metal
+METALLIB  := xcrun -sdk macosx metallib
+MTLFLAGS  ?= -std=metal4.1 -O3 -Isrc
+
+KERNELS   := $(filter-out kernels/bench_%.metal,$(wildcard kernels/*.metal))
+SRC       := $(wildcard src/*.cpp)
+OBJ       := $(SRC:%.cpp=build/obj/%.o)
+
+all: build/melband build/melband.metallib
+
+build/obj/%.o: %.cpp $(wildcard src/*.h)
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+
+build/air/%.air: kernels/%.metal $(wildcard kernels/*.h)
+	@mkdir -p $(@D)
+	$(METAL) $(MTLFLAGS) -c $< -o $@
+
+build/melband.metallib: $(KERNELS:kernels/%.metal=build/air/%.air)
+	$(METALLIB) $^ -o $@
+
+build/melband: $(filter-out build/obj/src/main.o,$(OBJ)) build/obj/src/main.o
+	$(CXX) $(CXXFLAGS) $^ $(LDLIBS) -o $@
+
+build/bench_gemm.metallib: build/air/bench_gemm.air
+	$(METALLIB) $^ -o $@
+
+build/bench_gemm: build/obj/tools/bench_gemm.o build/obj/src/gpu.o build/bench_gemm.metallib
+	$(CXX) $(CXXFLAGS) build/obj/tools/bench_gemm.o build/obj/src/gpu.o $(LDLIBS) -o $@
+
+build/obj/tools/%.o: tools/%.cpp $(wildcard src/*.h)
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+
+clean:
+	rm -rf build
