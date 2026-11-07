@@ -151,7 +151,7 @@ void ReUse::run_norm(const Buf &x, bool half_t, const RuStatsP &sp0, const Norm 
     sp.groups = cdiv(sp.H, kRowsPerGroup);
     g_.dispatch(half_t ? "ru_stats_h" : "ru_stats_f", {x, part_}, sp, MTL::Size(sp.groups, 1, 1), MTL::Size(256, 1, 1));
     g_.barrier();
-    g_.dispatch("ru_stats_final", {part_, n.gamma, n.beta, ss_}, sp, MTL::Size(1, 1, 1), MTL::Size(64, 1, 1));
+    g_.dispatch("ru_stats_final", {part_, n.gamma, n.beta, ss_}, sp, MTL::Size(RU_C, 1, 1), MTL::Size(256, 1, 1));
     g_.barrier();
     g_.dispatch(half_t ? "ru_norm_apply_h" : "ru_norm_apply_f", {x, ss_, n.alpha}, sp, MTL::Size(1, cdiv(sp.H * sp.W, 4), 1), MTL::Size(64, 4, 1));
     g_.barrier();
@@ -235,7 +235,7 @@ double ReUse::forward(const float *in, uint32_t len, std::vector<float> &out, co
         RuStatsP sp{4 * T2, 2 * F2, 2 * F2, 0, 0, kRowsPerGroup, cdiv(4 * T2, kRowsPerGroup)};
         g_.dispatch("ru_stats_h", {full_, part_}, sp, MTL::Size(sp.groups, 1, 1), MTL::Size(256, 1, 1));
         g_.barrier();
-        g_.dispatch("ru_stats_final", {part_, D.n2.gamma, D.n2.beta, ss_}, sp, MTL::Size(1, 1, 1), MTL::Size(64, 1, 1));
+        g_.dispatch("ru_stats_final", {part_, D.n2.gamma, D.n2.beta, ss_}, sp, MTL::Size(RU_C, 1, 1), MTL::Size(256, 1, 1));
         g_.barrier();
         g_.dispatch(dec == 0 ? "ru_head_mag" : "ru_head_pha", {full_, ss_, D.n2.alpha, D.headw, D.headb, dec == 0 ? amp : pha},
                     RuOutP{frames, RU_F, 2 * F2, len_out}, MTL::Size(cdiv(RU_F, 64), frames, 1), MTL::Size(64, 1, 1));

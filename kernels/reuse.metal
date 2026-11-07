@@ -89,10 +89,12 @@ template [[host_name("ru_stats_h")]] kernel void ru_stats<half>(device const hal
 template [[host_name("ru_stats_f")]] kernel void ru_stats<float>(device const float *, device float4 *, constant RuStatsP &, uint, uint);
 
 kernel void ru_stats_final(device const float4 *part [[buffer(0)]], device const float *gamma [[buffer(1)]], device const float *beta [[buffer(2)]],
-                           device float2 *ss [[buffer(3)]], constant RuStatsP &p [[buffer(4)]], uint c [[thread_position_in_grid]]) {
-    if (c >= RU_C) return;
+                           device float2 *ss [[buffer(3)]], constant RuStatsP &p [[buffer(4)]], uint c [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+    // one threadgroup per channel: 256 threads combine strided partials (Chan), then a tree over threadgroup memory
+    threadgroup float3 sh[256];
     float n = 0.0f, mean = 0.0f, m2 = 0.0f;
-    for (uint g = 0; g < p.groups; ++g) {
+    for (uint g = tid; g < p.groups; g += 256) {
         const float4 o = part[g * RU_C + c];
         if (o.x == 0.0f) continue;
         const float nn = n + o.x, d = o.y - mean;
@@ -100,9 +102,24 @@ kernel void ru_stats_final(device const float4 *part [[buffer(0)]], device const
         m2 += o.z + d * d * n * o.x / nn;
         n = nn;
     }
-    const float rstd = 1.0f / precise::sqrt(m2 / n + 1e-5f);
-    const float scale = rstd * gamma[c];
-    ss[c] = float2(scale, beta[c] - mean * scale);
+    sh[tid] = float3(n, mean, m2);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            const float3 a = sh[tid], b = sh[tid + s];
+            if (b.x > 0.0f) {
+                const float nn = a.x + b.x, d = b.y - a.y;
+                sh[tid] = a.x > 0.0f ? float3(nn, a.y + d * b.x / nn, a.z + b.z + d * d * a.x * b.x / nn) : b;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) {
+        const float3 r = sh[0];
+        const float rstd = 1.0f / precise::sqrt(r.z / r.x + 1e-5f);
+        const float scale = rstd * gamma[c];
+        ss[c] = float2(scale, beta[c] - r.y * scale);
+    }
 }
 
 template <typename T>
