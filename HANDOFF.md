@@ -122,3 +122,19 @@ Order (gain per effort):
   RE-USE >= ~1.3 s/min with an fp32 scan. Neither goal (kim 0.21, RE-USE < 0.77) is reachable with these exact
   models on the M5 Max. Route that can: a distilled student (one network doing separation + restoration, trained on
   kim -> RE-USE outputs generated with these ports), needs GPU training and the owner's listening gate.
+
+## Exact-only push (owner, 2026-11-07: "don't decrease quality. keep hammering both of them exact optimisations")
+
+No int8 / half-scan defaults; anything that loses parity stays opt-in. Checkpoints (10 min Il Post file, M5 Max):
+- kim: 0.77 -> 0.65-0.68 s per audio minute (chunk 124 -> ~107 ms; output vs v0 84 dB). Wins: cooperative
+  load/store epilogues (library-ordered residual RMW and fp16 stores), bias via library load (row-broadcast stride-0
+  view) for GELU/tanh, gates folded into QKV (N 1544, sigmoid in the attention store), fused out/in RMSNorm chain,
+  attention K/V staging 8 halves per thread (time attention 26 -> 22.5 ms), parallel tiled weight prep (load
+  0.5 -> 0.15 s). Rejected: fp16 residual increments folded into the norms (-0.7 ms, -0.3 dB; KIM_FUSED_RESID),
+  128-query attention tiles (no gain).
+- RE-USE: hop 0.5 4.59 -> 4.47 s/min (single chunk ~300 ms; sustained ~370 ms, thermal). Wins: fused
+  bidirectional Mamba with in-epilogue LN (`ru_mamba5`, 265 -> 251 ms per chunk), parallel IN finaliser. Rejected:
+  fp16 P (overflow). Chunk profile: Mamba 251 (77%), conv3x3 34, IN stats/apply 18, direct DFTs 12, rest ~10.
+- Next: warp-specialised Mamba (producer simdgroups run in_proj/conv/x_proj for block b+1 while consumers scan
+  block b; tensor units and ALUs overlap), conv epilogue via library store + halo-column fix, IN stats in conv
+  epilogue, FFT STFT/iSTFT, kim attention (freq attention latency, double-buffered K/V).
