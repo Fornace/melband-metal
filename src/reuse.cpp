@@ -212,8 +212,9 @@ double ReUse::forward(const float *in, uint32_t len, std::vector<float> &out, co
             const RuMambaP mp = m == 0 ? RuMambaP{T2, F2, 1, F2, rflags} : RuMambaP{F2, 1, F2, T2, rflags};
             static const bool fused = getenv("RU_MAMBA_SPLIT") == nullptr;
             if (fused) {
-                g_.dispatch("ru_mamba5", {trunk, mamba_w_[blk][m], P_, wxsTh_[blk][m], bop_[blk][m], lnw_[blk][m], lnb_[blk][m]}, mp,
-                            MTL::Size(mp.nseq, 1, 1), MTL::Size(256, 1, 1));
+                static const bool ws = getenv("RU_MAMBA_WS") != nullptr;
+                g_.dispatch(ws ? "ru_mamba6" : "ru_mamba5", {trunk, mamba_w_[blk][m], P_, wxsTh_[blk][m], bop_[blk][m], lnw_[blk][m], lnb_[blk][m]}, mp,
+                            MTL::Size(mp.nseq, 1, 1), MTL::Size(ws ? 512 : 256, 1, 1));
                 g_.barrier();
                 if (blk == 0 && m == 0) stage("b0.time");
                 continue;

@@ -974,8 +974,9 @@ kernel void ru_mamba5(device float *x [[buffer(0)]], device const uchar *wts [[b
                       uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup half xt[16 * RU_C];          // 4 KB
     threadgroup half xb[16 * RU_DI];         // 16 KB: x part -> u -> y
-    threadgroup float dbl[16 * RU_XP];       // 6 KB
-    threadgroup float pre[16 * RU_C];
+    threadgroup float dblpre[16 * RU_C];     // x_proj outputs (16 x 48) during the scan, then the LN input (16 x 64)
+    threadgroup float *dbl = dblpre;
+    threadgroup float *pre = dblpre;
     threadgroup bfloat *yb = (threadgroup bfloat *)xb;   // y reuses the u/z buffer in bfloat (fp16 can overflow)
     const uint seq = tg.x;
     for (uint dir = 0; dir < 2; ++dir) {
@@ -1319,4 +1320,211 @@ kernel void ru_ln_combine2(device float *x [[buffer(0)]], device const float *P 
     const float rstd = 1.0f / precise::sqrt(var + 1e-5f);
     xr[lane] = x0 + fma(d0 * rstd, lnw[lane], lnb[lane]);
     xr[lane + 32] = x1 + fma(d1 * rstd, lnw[lane + 32], lnb[lane + 32]);
+}
+
+// ---------------------------------------------------------------- warp-specialised Mamba (8-position blocks, 512 threads)
+// simdgroups 8..15 (producer): front of block t (x tile, in_proj x, conv -> u, x_proj, in_proj z) and back of block t-2
+// (out projection, x Wxsum, LayerNorm + residual); simdgroups 0..7 (consumer): conv -> u and the selective scan of
+// block t-1. Five uniform barriers per tick; buffers double-buffered by block parity where both roles touch them.
+#define W6_R 8
+kernel void ru_mamba6(device float *x [[buffer(0)]], device const uchar *wts [[buffer(1)]], device float *Pf [[buffer(2)]],
+                      device half *wxsTh [[buffer(3)]], device const float *bop [[buffer(4)]], device const float *lnw [[buffer(5)]],
+                      device const float *lnb [[buffer(6)]], constant RuMambaP &p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half XT[2][W6_R * RU_C];
+    threadgroup half XP[W6_R * RU_DI];
+    threadgroup half U[W6_R * RU_DI];
+    threadgroup float DBL[2][W6_R * RU_XP];
+    threadgroup half Z[W6_R * RU_DI];
+    threadgroup bfloat Y[2][W6_R * RU_DI];
+    threadgroup float PRE[W6_R * RU_C];
+    const bool prod = sg >= 8;
+    const uint psg = sg - 8, ch = prod ? tid - 256 : tid;   // channel owned in conv / scan
+    const uint seq = tg.x, L = p.L;
+    const ulong row0 = ulong(seq) * p.base_stride;
+    const uint nb = (L + W6_R - 1) / W6_R;
+    for (uint dir = 0; dir < 2; ++dir) {
+        device const uchar *w = wts + ulong(dir) * MW_SIZE;
+        device half *w_in = (device half *)(w + MW_WIN);
+        device half *w_x = (device half *)(w + MW_WX);
+        device half *w_comb = (device half *)(w + MW_WCOMB);
+        const float4 cw = *(device const float4 *)(w + MW_CONVW + ch * 16);
+        const float cb = ((device const float *)(w + MW_CONVB))[ch];
+        const float4 wdt = *(device const float4 *)(w + MW_WDT + ch * 16);
+        const float bdt = ((device const float *)(w + MW_BDT))[ch], Dd = ((device const float *)(w + MW_D))[ch];
+        float a2d[RU_DS], h[RU_DS];
+        for (uint n = 0; n < RU_DS; ++n) { h[n] = 0.0f; a2d[n] = ((device const float *)(w + MW_A2))[ch * RU_DS + n]; }
+        float hx0 = 0.0f, hx1 = 0.0f, hx2 = 0.0f;
+        float u[W6_R], zr[W6_R];
+        for (uint t = 0; t < nb + 2; ++t) {
+            const int bf = int(t), bc = int(t) - 1, bb = int(t) - 2;
+            const bool front = bf < int(nb), cons = bc >= 0 && bc < int(nb), back = bb >= 0;
+            const uint nv_c = cons ? min(uint(W6_R), L - uint(bc) * W6_R) : 0u;
+            const uint nv_b = back ? min(uint(W6_R), L - uint(bb) * W6_R) : 0u;
+            const uint nv_f = front ? min(uint(W6_R), L - uint(bf) * W6_R) : 0u;
+            // ---- phase 1: producer back(bb) matmuls | consumer conv of bc + z to registers + scan 0..1
+            constexpr auto dsc_out = matmul2d_descriptor(W6_R, 16, 256);
+            matmul2d<dsc_out, execution_simdgroup> op_out;
+            constexpr auto dsc_wx = matmul2d_descriptor(W6_R, 16, 64);
+            matmul2d<dsc_wx, execution_simdgroup> op_wx;
+            tensor<threadgroup half, extents<int32_t, 64, W6_R>, tensor_inline> Awx(XT[(t + 2) & 1], extents<int32_t, 64, W6_R>(), array<int32_t, 2>{1, 64});
+            tensor<device half, extents<int32_t, 16, 64>, tensor_inline> Bwx(wxsTh + (psg & 3) * 16, extents<int32_t, 16, 64>(), array<int32_t, 2>{1, 64});
+            auto wT = op_wx.template get_destination_cooperative_tensor<decltype(Awx), decltype(Bwx), float>();
+            if (prod) {
+                if (back && psg < 4) {
+                    const uint c0 = psg * 16;
+                    tensor<threadgroup bfloat, extents<int32_t, 256, W6_R>, tensor_inline> A(Y[bb & 1], extents<int32_t, 256, W6_R>(), array<int32_t, 2>{1, RU_DI});
+                    tensor<device half, extents<int32_t, 16, 256>, tensor_inline> B(w_comb + c0, extents<int32_t, 16, 256>(), array<int32_t, 2>{1, 64});
+                    auto cT = op_out.template get_destination_cooperative_tensor<decltype(A), decltype(B), float>();
+                    op_out.run(A, B, cT);
+                    #pragma unroll
+                    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                        if (!cT.is_valid_element(i)) continue;
+                        auto idx = cT.get_multidimensional_index(i);
+                        const uint kk = idx[1];
+                        if (dir == 0) {
+                            if (kk < nv_b) Pf[(row0 + ulong(uint(bb) * W6_R + kk) * p.seq_stride) * RU_C + c0 + idx[0]] = cT[i];
+                        } else PRE[kk * RU_C + c0 + idx[0]] = cT[i];
+                    }
+                } else if (back && dir == 1) op_wx.run(Awx, Bwx, wT);
+            } else if (cons) {
+                #pragma unroll
+                for (uint k = 0; k < W6_R; ++k) {
+                    const float xv = float(XP[k * RU_DI + ch]);
+                    const float cv = fma(cw.x, hx0, fma(cw.y, hx1, fma(cw.z, hx2, fma(cw.w, xv, cb))));
+                    hx0 = hx1; hx1 = hx2; hx2 = xv;
+                    u[k] = cv / (1.0f + fast::exp(-cv));
+                    zr[k] = float(Z[k * RU_DI + ch]);
+                }
+            }
+#define W6_SCAN(K0)                                                                                              \
+            if (!prod && cons) {                                                                                 \
+                _Pragma("unroll")                                                                                \
+                for (uint k = K0; k < K0 + 2; ++k) {                                                             \
+                    if (k >= nv_c) break;                                                                        \
+                    threadgroup const float4 *r = (threadgroup const float4 *)(DBL[bc & 1] + k * RU_XP);         \
+                    const float4 dr = r[0];                                                                      \
+                    float dt = fma(dr.x, wdt.x, fma(dr.y, wdt.y, fma(dr.z, wdt.z, fma(dr.w, wdt.w, bdt))));      \
+                    dt = dt > 20.0f ? dt : fast::log(1.0f + fast::exp(dt));                                      \
+                    const float dtu = dt * u[k];                                                                 \
+                    float y = 0.0f;                                                                              \
+                    _Pragma("unroll")                                                                            \
+                    for (uint q = 0; q < 4; ++q) {                                                               \
+                        const float4 Bq = r[1 + q], Cq = r[5 + q];                                               \
+                        _Pragma("unroll")                                                                        \
+                        for (uint j = 0; j < 4; ++j) {                                                           \
+                            const uint n = q * 4 + j;                                                            \
+                            const float dA = fast::exp2(dt * a2d[n]);                                            \
+                            h[n] = fma(dA, h[n], dtu * Bq[j]);                                                   \
+                            y = fma(Cq[j], h[n], y);                                                             \
+                        }                                                                                        \
+                    }                                                                                            \
+                    y = fma(u[k], Dd, y);                                                                        \
+                    y *= zr[k] / (1.0f + fast::exp(-zr[k]));                                                     \
+                    Y[bc & 1][k * RU_DI + ch] = bfloat(y);                                                       \
+                }                                                                                                \
+            }
+            W6_SCAN(0)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // ---- phase 2: producer adds x Wxsum into PRE, loads x tile of bf | consumer scan 2..3
+            if (prod) {
+                if (back && dir == 1 && psg >= 4) {
+                    const uint c0 = (psg & 3) * 16;
+                    #pragma unroll
+                    for (uint16_t i = 0; i < wT.get_capacity(); ++i) {
+                        if (!wT.is_valid_element(i)) continue;
+                        auto idx = wT.get_multidimensional_index(i);
+                        PRE[idx[1] * RU_C + c0 + idx[0]] += wT[i];
+                    }
+                }
+                if (front) {
+                    for (uint e = tid - 256; e < W6_R * RU_C / 4; e += 256) {
+                        const uint k = e >> 4, c4 = e & 15;
+                        float4 v = 0.0f;
+                        if (k < nv_f) {
+                            const uint l = uint(bf) * W6_R + k, pos = dir ? L - 1 - l : l;
+                            v = *(device const float4 *)(x + (row0 + ulong(pos) * p.seq_stride) * RU_C + c4 * 4);
+                        }
+                        *(threadgroup half4 *)(XT[bf & 1] + k * RU_C + c4 * 4) = half4(v);
+                    }
+                }
+            }
+            W6_SCAN(2)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // ---- phase 3: producer LayerNorm of bb (backward), in_proj x of bf | consumer scan 4..5
+            if (prod) {
+                if (back && dir == 1 && psg < nv_b) {
+                    const uint kk = psg, l = uint(bb) * W6_R + kk, pos = L - 1 - l;
+                    const ulong row = row0 + ulong(pos) * p.seq_stride;
+                    const float a0 = PRE[kk * RU_C + lane] + Pf[row * RU_C + lane] + bop[lane];
+                    const float a1 = PRE[kk * RU_C + lane + 32] + Pf[row * RU_C + lane + 32] + bop[lane + 32];
+                    const float mean = simd_sum(a0 + a1) / 64.0f;
+                    const float d0 = a0 - mean, d1 = a1 - mean;
+                    const float rstd = 1.0f / precise::sqrt(simd_sum(d0 * d0 + d1 * d1) / 64.0f + 1e-5f);
+                    device float *xr = x + row * RU_C;
+                    xr[lane] += fma(d0 * rstd, lnw[lane], lnb[lane]);
+                    xr[lane + 32] += fma(d1 * rstd, lnw[lane + 32], lnb[lane + 32]);
+                }
+                if (front) {
+                    constexpr auto dsc = matmul2d_descriptor(W6_R, 32, 64);
+                    matmul2d<dsc, execution_simdgroup> op;
+                    tensor<threadgroup half, extents<int32_t, 64, W6_R>, tensor_inline> A(XT[bf & 1], extents<int32_t, 64, W6_R>(), array<int32_t, 2>{1, 64});
+                    tensor<device half, extents<int32_t, 32, 64>, tensor_inline> B(w_in + psg * 32, extents<int32_t, 32, 64>(), array<int32_t, 2>{1, 512});
+                    auto cT = op.template get_destination_cooperative_tensor<decltype(A), decltype(B), float>();
+                    op.run(A, B, cT);
+                    #pragma unroll
+                    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                        if (!cT.is_valid_element(i)) continue;
+                        auto idx = cT.get_multidimensional_index(i);
+                        XP[idx[1] * RU_DI + psg * 32 + idx[0]] = half(cT[i]);
+                    }
+                }
+            }
+            W6_SCAN(4)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // ---- phase 4: producer conv of bf -> U | consumer scan 6..7
+            if (prod && front) {
+                #pragma unroll
+                for (uint k = 0; k < W6_R; ++k) {
+                    const float xv = float(XP[k * RU_DI + ch]);
+                    const float cv = fma(cw.x, hx0, fma(cw.y, hx1, fma(cw.z, hx2, fma(cw.w, xv, cb))));
+                    hx0 = hx1; hx1 = hx2; hx2 = xv;
+                    U[k * RU_DI + ch] = half(cv / (1.0f + fast::exp(-cv)));
+                }
+            }
+            W6_SCAN(6)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // ---- phase 5: producer x_proj (U -> DBL[bf]) and in_proj z (-> Z) | consumer idle
+            if (prod && front) {
+                if (psg < 3) {
+                    constexpr auto dsc = matmul2d_descriptor(W6_R, 16, 256);
+                    matmul2d<dsc, execution_simdgroup> op;
+                    tensor<threadgroup half, extents<int32_t, 256, W6_R>, tensor_inline> A(U, extents<int32_t, 256, W6_R>(), array<int32_t, 2>{1, RU_DI});
+                    tensor<device half, extents<int32_t, 16, 256>, tensor_inline> B(w_x + psg * 16, extents<int32_t, 16, 256>(), array<int32_t, 2>{1, RU_XP});
+                    auto cT = op.template get_destination_cooperative_tensor<decltype(A), decltype(B), float>();
+                    op.run(A, B, cT);
+                    #pragma unroll
+                    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                        if (!cT.is_valid_element(i)) continue;
+                        auto idx = cT.get_multidimensional_index(i);
+                        DBL[bf & 1][idx[1] * RU_XP + psg * 16 + idx[0]] = cT[i];
+                    }
+                }
+                constexpr auto dsz = matmul2d_descriptor(W6_R, 32, 64);
+                matmul2d<dsz, execution_simdgroup> opz;
+                tensor<threadgroup half, extents<int32_t, 64, W6_R>, tensor_inline> A(XT[bf & 1], extents<int32_t, 64, W6_R>(), array<int32_t, 2>{1, 64});
+                tensor<device half, extents<int32_t, 32, 64>, tensor_inline> B(w_in + 256 + psg * 32, extents<int32_t, 32, 64>(), array<int32_t, 2>{1, 512});
+                auto zT = opz.template get_destination_cooperative_tensor<decltype(A), decltype(B), float>();
+                opz.run(A, B, zT);
+                #pragma unroll
+                for (uint16_t i = 0; i < zT.get_capacity(); ++i) {
+                    if (!zT.is_valid_element(i)) continue;
+                    auto idx = zT.get_multidimensional_index(i);
+                    Z[idx[1] * RU_DI + psg * 32 + idx[0]] = half(zT[i]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    }
 }
