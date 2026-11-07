@@ -31,7 +31,7 @@ private:
     Buf band_freqs_, band_info_, band_g_, band_wt_, band_b_;
     Layer layers_[12];
     Buf rope_time_, rope_freq_;
-    Buf xn_, qkv_, gate_, ao_, h_, xh_, h1_, h2_;
+    Buf xn_, qkv_, gate_, ao_, h_, dlt_, xh_, h1_, h2_;
     Buf m_w1_, m_b1_, m_w2_, m_b2_, m_w3_, m_b3_, ftab_;
     Buf grp_n1536_, grp_qkv_, grp_n384_, grp_m1_, grp_m2_, grp_m3_;
     uint32_t m3_maxN_ = 0;

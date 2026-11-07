@@ -184,6 +184,7 @@ Kim::Kim(Gpu &g, const std::string &path) : g_(g) {
     gate_ = g.alloc(rows * MB_HEADS * 4);
     ao_ = g.alloc(rows * MB_INNER * 2);
     h_ = g.alloc(rows * MB_FF * 2);
+    dlt_ = g.alloc(rows * MB_DIM * 2);
     xh_ = g.alloc(rows * MB_DIM * 2);
     h1_ = g.alloc(size_t(MB_BANDS) * kMaxFrames * MB_FF * 2);
     h2_ = g.alloc(size_t(MB_BANDS) * kMaxFrames * MB_FF * 2);
@@ -227,20 +228,35 @@ double Kim::forward(const float *in, uint32_t len, std::vector<float> &out, cons
         else g_.dispatch(time ? "attention" : "attention_freq", {qkv_, ly.bg, time ? rope_time_ : rope_freq_, ao_}, ap,
                          MTL::Size(cdiv(ap.seq_len, 64), MB_HEADS, ap.num_seq), t128);
         g_.barrier();
-        g_.dispatch(getenv("KIM_OLD_RESID") ? "gemm_resid" : "gemm_resid_ls", {ao_, ly.wout, x, ly.b2, grp_n384_}, GemmP{rows, MB_INNER, MB_DIM, MB_INNER, MB_DIM, MB_DIM, 0, 0, 0, 0},
-                    MTL::Size(MB_DIM / 128, cdiv(rows, 64), 1), t128);
+        static const bool old_resid = getenv("KIM_FUSED_RESID") == nullptr;   // fused fp16 increments cost 0.3 dB: opt-in only
+        if (old_resid) {
+            g_.dispatch("gemm_resid_ls", {ao_, ly.wout, x, ly.b2, grp_n384_}, GemmP{rows, MB_INNER, MB_DIM, MB_INNER, MB_DIM, MB_DIM, 0, 0, 0, 0},
+                        MTL::Size(MB_DIM / 128, cdiv(rows, 64), 1), t128);
+            g_.barrier();
+            g_.dispatch("rmsnorm_h", {x, ly.g_ff, xn_}, np, nrm, t128);
+        } else {   // out-proj writes an fp16 increment; the FF norm adds it to x
+            g_.dispatch("gemm_half_ls", {ao_, ly.wout, dlt_, ly.b2, grp_n384_}, GemmP{rows, MB_INNER, MB_DIM, MB_INNER, MB_DIM, MB_DIM, 0, 0, 0, 0},
+                        MTL::Size(MB_DIM / 128, cdiv(rows, 64), 1), t128);
+            g_.barrier();
+            g_.dispatch("rmsnorm_add_h", {x, dlt_, ly.g_ff, ly.g_ff, xn_}, np, nrm, t128);
+        }
         g_.barrier();
-        g_.dispatch("rmsnorm_h", {x, ly.g_ff, xn_}, np, nrm, t128);
-        g_.barrier();
-        g_.dispatch(getenv("KIM_OLD_H") ? "gemm_gelu" : (getenv("KIM_NO_BL") ? "gemm_gelu_ls" : "gemm_gelu_bl"), {xn_, ly.w1, h_, ly.b1, grp_n1536_}, GemmP{rows, MB_DIM, MB_FF, MB_DIM, MB_FF, MB_FF, 0, 0, 0, 0},
+        g_.dispatch(getenv("KIM_OLD_H") ? "gemm_gelu" : "gemm_gelu_bl", {xn_, ly.w1, h_, ly.b1, grp_n1536_}, GemmP{rows, MB_DIM, MB_FF, MB_DIM, MB_FF, MB_FF, 0, 0, 0, 0},
                     MTL::Size(MB_FF / 128, cdiv(rows, 64), 1), t128);
         g_.barrier();
-        g_.dispatch(getenv("KIM_OLD_RESID") ? "gemm_resid_bias" : "gemm_resid_bias_ls", {h_, ly.w2, x, ly.b2, grp_n384_}, GemmP{rows, MB_FF, MB_DIM, MB_FF, MB_DIM, MB_DIM, 0, 0, 0, 0},
-                    MTL::Size(MB_DIM / 128, cdiv(rows, 64), 1), t128);
-        g_.barrier();
-        if (nochain) g_.dispatch(L < 11 ? "rmsnorm_f" : "rmsnorm_fh", {x, ly.g_out, xh_}, np, nrm, t128);
-        else if (L < 11) g_.dispatch("rmsnorm_chain", {x, ly.g_out, layers_[L + 1].g_attn, xn_}, np, nrm, t128);   // also next input norm
-        else g_.dispatch("rmsnorm_fh", {x, ly.g_out, xh_}, np, nrm, t128);
+        if (old_resid) {
+            g_.dispatch("gemm_resid_bias_ls", {h_, ly.w2, x, ly.b2, grp_n384_}, GemmP{rows, MB_FF, MB_DIM, MB_FF, MB_DIM, MB_DIM, 0, 0, 0, 0},
+                        MTL::Size(MB_DIM / 128, cdiv(rows, 64), 1), t128);
+            g_.barrier();
+            if (L < 11) g_.dispatch("rmsnorm_chain", {x, ly.g_out, layers_[L + 1].g_attn, xn_}, np, nrm, t128);
+            else g_.dispatch("rmsnorm_fh", {x, ly.g_out, xh_}, np, nrm, t128);
+        } else {   // FF2 (+ bias) writes an fp16 increment; the output norm adds it
+            g_.dispatch("gemm_bias_h", {h_, ly.w2, dlt_, ly.b2, grp_n384_}, GemmP{rows, MB_FF, MB_DIM, MB_FF, MB_DIM, MB_DIM, 0, 0, 0, 0},
+                        MTL::Size(MB_DIM / 128, cdiv(rows, 64), 1), t128);
+            g_.barrier();
+            if (L < 11) g_.dispatch("rmsnorm_add_chain", {x, dlt_, ly.g_out, layers_[L + 1].g_attn, xn_}, np, nrm, t128);
+            else g_.dispatch("rmsnorm_add_fh", {x, dlt_, ly.g_out, ly.g_out, xh_}, np, nrm, t128);
+        }
         stage((std::string("layer") + std::to_string(L / 2) + (time ? ".time" : ".freq")).c_str());
     }
     g_.dispatch(getenv("KIM_OLD_H") ? "gemm_tanh" : (getenv("KIM_NO_BL") ? "gemm_tanh_ls" : "gemm_tanh_bl"), {xh_, m_w1_, h1_, m_b1_, grp_m1_}, GemmP{frames, MB_DIM, MB_FF, MB_BANDS * MB_DIM, 0, 0, 0, 0, 0, 0},
