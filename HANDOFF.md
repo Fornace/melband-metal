@@ -138,3 +138,14 @@ No int8 / half-scan defaults; anything that loses parity stays opt-in. Checkpoin
 - Next: warp-specialised Mamba (producer simdgroups run in_proj/conv/x_proj for block b+1 while consumers scan
   block b; tensor units and ALUs overlap), conv epilogue via library store + halo-column fix, IN stats in conv
   epilogue, FFT STFT/iSTFT, kim attention (freq attention latency, double-buffered K/V).
+- 2026-11-07 later: kim 0.64-0.67 s per audio minute (10 min in 6.4-6.7 s). RE-USE 4.42 s/min at hop 0.5, 2.32 s/min
+  without overlap (sustained ~0.38 s per 10 s chunk vs ~0.30 s single-chunk: thermal). Added: inverse STFT as an fp32
+  GEMM (5.7 -> 1.3 ms). Rejected with evidence: forward STFT as an fp32 GEMM (matmul2d fp32 runs at reduced internal
+  precision: magnitude 67 vs 121 dB, -4 dB end to end); warp-specialised Mamba (`ru_mamba6`, bit-identical, 2x
+  slower: 8-position blocks are barrier-bound; 16-position double buffering needs ~46 KB > 32 KB); lower threadgroup
+  memory for occupancy (no change). Overlap probe: matmul2d on some simdgroups and ALU on others in one threadgroup
+  overlap 70-85%, so a coarser producer/consumer split is the remaining structural idea for Mamba.
+- Where RE-USE time goes now (per 10 s chunk ~296 ms): fused Mamba ~251 (scan ~110 at ~87% of the ALU floor; in_proj
+  ~35, x_proj/out ~30, loads/conv/LN/barriers ~75), conv3x3 34 (~48 TFLOP/s), IN stats/apply ~18, forward DFT 6.
+  Small exact items left: FFT forward STFT (~5 ms), IN stats in the conv epilogue (~4 ms), conv epilogue via library
+  store (~3 ms). Kim (~107 ms per chunk): attention 22.7 + 4, GEMMs ~75 (70-80% of probe peak), norms ~10.
