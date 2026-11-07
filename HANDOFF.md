@@ -54,3 +54,25 @@ See the log at the end of this file; update it at each milestone.
   (3.6 TOP at the measured 68-102 TOP/s int8 matmul2d). fp16 matmul2d measured 47-55 TFLOP/s, relaxed precision no
   faster. Estimated ceilings: exact fp16 with fused norms / coalesced epilogues / better attention ~0.6 s/min;
   W8A8 int8 (needs a listening check) ~0.45-0.5 s/min. Not started: those optimisations, RE-USE port.
+
+## RE-USE-laughter port (started 2026-11-07)
+
+Owner's restoration choice: `nvidia/NVIDIA-NemotronLabs-RE-USE-laughter` (OpenMDW-1.1), weights and code in
+`~/works/reference/NVIDIA-NemotronLabs-RE-USE-laughter`. Reference runner: the sibling session's
+`~/works/scratch/pipeline-search/restore-work/reuse.py` (official model code, Mamba scan on CPU loop or Metal,
+parity 116-141 dB vs fp32), applied as the HF Space does: 10 s chunks, 50% hop, Hann-weighted OLA, sweep guard
+(frames with > 50% zero magnitude zeroed), SFI STFT at 44.1 kHz: n_fft = win = 1764, hop 220, F = 883.
+Owner's goal: faster than kim's 0.77 s per audio minute. Today (sibling's MPS port) 23 s per audio minute.
+
+Architecture (cfg identical across the three RE-USE repos): input [2, T+2, F+2] (log1p mag, phase, 2 zero rows/cols)
+-> DenseEncoder (1x1 2->64, IN+PReLU; DenseBlock 4 x 3x3 convs dilated (1,2,4,8) in time, dense concat
+64..256 -> 64, IN+PReLU each; conv (1,3) stride (4,2) -> [64, T'=502, F'=442] per 10 s) -> 30 TFMamba blocks
+(time then freq bidirectional Mamba: d_model 64, d_inner 256, d_state 16, dt_rank 4, d_conv 4; out =
+LN(Linear(128->64)(cat(fw+x, bw+x))) + x) -> mag and phase decoders (DenseBlock at T'xF', SPConvTranspose (1,3)
+r=2 in freq then r=4 in time, IN+PReLU, 1x1 to mag / atan2(r, i)).
+
+Cost per audio minute without chunk overlap: Mamba projections ~20 TFLOP (small K: 64 and 256), scan ~650 G exp
++ ~2.6 T FMA (A_log is trained far from log(n+1): no closed form), convolutions ~10 TFLOP (encoder DenseBlock
+at full resolution dominates). Measured on M5 Max: exp2 3.7 T/s (fp32 = fp16), FMA 6.5 T/s, fp16 matmul2d
+47-55 TFLOP/s, int8 68-102 TOP/s. Realistic exact floor ~1-1.3 s per audio minute; the Space's 50% overlap
+doubles it.
