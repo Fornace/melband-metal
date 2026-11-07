@@ -34,6 +34,8 @@ public:
     double end_wait();                             // commit, wait, return GPU-side seconds (event wall)
     MTL::Device *dev = nullptr;
     size_t allocated = 0;
+    bool profile = false;                          // commit and time every dispatch on its own
+    std::unordered_map<std::string, std::pair<int, double>> prof;
 
 private:
     MTL4::CommandQueue *queue_ = nullptr;

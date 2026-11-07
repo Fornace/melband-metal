@@ -45,3 +45,12 @@ See the log at the end of this file; update it at each milestone.
   STFT 135 dB, transformer taps 59-69 dB. 10 min stereo (`bench10.wav`, Il Post): 7.7 s end to end (0.77 s per
   audio minute, load 0.5 s), vs audio-separator kim 17 s/min and demucs-mlx-swift htdemucs 4.2 s (0.42 s/min) on the
   same file. GEMM probe: fp16 matmul2d 47-55 TFLOP/s on kim shapes (64x128 tiles). Kim is ~25 TFLOP per audio minute.
+- 2026-11-07 parity on the voted outputs: `tools/parity_dev.py`, 40 dev windows vs audio-separator kim
+  (`variants/kim/dev`, MPS fp32): SNR min 60.6, median 66.9, max 72.6 dB, max |d| ~1e-4.
+- 2026-11-07 profile (`melband profile TAPS`), one full chunk 124 ms: attention 28 ms, GEMMs 82 ms (QKV 21, FF1 24,
+  FF2 24, out 13), RMSNorm 18 ms, gates 3.6 ms, STFT/iSTFT/band/mask < 4 ms.
+- Target analysis: htdemucs (demucs-mlx-swift) is 0.42 s per audio minute on long audio (the earlier 5 s/min was
+  startup over short clips). 2x faster = 0.21 s/min = ~38 ms per kim chunk, below the int8 GEMM floor alone
+  (3.6 TOP at the measured 68-102 TOP/s int8 matmul2d). fp16 matmul2d measured 47-55 TFLOP/s, relaxed precision no
+  faster. Estimated ceilings: exact fp16 with fused norms / coalesced epilogues / better attention ~0.6 s/min;
+  W8A8 int8 (needs a listening check) ~0.45-0.5 s/min. Not started: those optimisations, RE-USE port.

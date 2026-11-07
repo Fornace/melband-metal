@@ -98,6 +98,13 @@ void Gpu::dispatch_raw(const std::string &fn, std::initializer_list<Buf> bufs, c
         ring_used_ = (ring_used_ + psize + kAlign - 1) & ~(kAlign - 1);
     }
     enc_->dispatchThreadgroups(groups, threads);
+    if (profile) {
+        const double s = end_wait();
+        auto &e = prof[fn];
+        e.first += 1;
+        e.second += s;
+        begin();
+    }
 }
 
 void Gpu::barrier() {

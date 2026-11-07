@@ -53,3 +53,31 @@ kernel void probe_coop(device half *A [[buffer(0)]], device half *B [[buffer(1)]
     device half *, device half *, device half *, device const float *, constant GemmP &, uint2);
 DIRECT(64, 32, 4) DIRECT(64, 64, 4) DIRECT(128, 64, 4) DIRECT(128, 64, 8) DIRECT(128, 128, 8) DIRECT(64, 128, 4)
 COOP(64, 32, 4) COOP(64, 64, 4) COOP(128, 64, 4) COOP(128, 64, 8) COOP(128, 128, 8) COOP(64, 128, 4)
+
+// relaxed-precision fp16 and int8 (int32 accumulate) on the best tile
+template <int TM, int TN, int SG>
+kernel void probe_relaxed(device half *A [[buffer(0)]], device half *B [[buffer(1)]], device float *C [[buffer(2)]],
+                          constant GemmP &p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]]) {
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(p.K, p.M), array<int32_t, 2>{1, int(p.lda)});
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tB(B, dextents<int32_t, 2>(p.N, p.K), array<int32_t, 2>{1, int(p.ldb)});
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tC(C, dextents<int32_t, 2>(p.N, p.M), array<int32_t, 2>{1, int(p.ldc)});
+    constexpr auto d = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent), false, false, true);
+    matmul2d<d, execution_simdgroups<SG>> op;
+    auto mA = tA.slice(0, int(tg.y) * TM); auto mB = tB.slice(int(tg.x) * TN, 0); auto mC = tC.slice(int(tg.x) * TN, int(tg.y) * TM);
+    op.run(mA, mB, mC);
+}
+template <int TM, int TN, int SG>
+kernel void probe_i8(device char *A [[buffer(0)]], device char *B [[buffer(1)]], device int *C [[buffer(2)]],
+                     constant GemmP &p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]]) {
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA((device int8_t *)A, dextents<int32_t, 2>(p.K, p.M), array<int32_t, 2>{1, int(p.lda)});
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tB((device int8_t *)B, dextents<int32_t, 2>(p.N, p.K), array<int32_t, 2>{1, int(p.ldb)});
+    tensor<device int32_t, dextents<int32_t, 2>, tensor_inline> tC((device int32_t *)C, dextents<int32_t, 2>(p.N, p.M), array<int32_t, 2>{1, int(p.ldc)});
+    constexpr auto d = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent));
+    matmul2d<d, execution_simdgroups<SG>> op;
+    auto mA = tA.slice(0, int(tg.y) * TM); auto mB = tB.slice(int(tg.x) * TN, 0); auto mC = tC.slice(int(tg.x) * TN, int(tg.y) * TM);
+    op.run(mA, mB, mC);
+}
+template [[host_name("probe_relaxed_64x128_4")]] kernel void probe_relaxed<64, 128, 4>(device half *, device half *, device float *, constant GemmP &, uint2);
+template [[host_name("probe_i8_64x128_4")]] kernel void probe_i8<64, 128, 4>(device char *, device char *, device int *, constant GemmP &, uint2);
+template [[host_name("probe_i8_128x128_4")]] kernel void probe_i8<128, 128, 4>(device char *, device char *, device int *, constant GemmP &, uint2);
+template [[host_name("probe_i8_128x128_8")]] kernel void probe_i8<128, 128, 8>(device char *, device char *, device int *, constant GemmP &, uint2);

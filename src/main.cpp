@@ -5,6 +5,7 @@
 #include "kim.h"
 #include "safetensors.h"
 #include "wav.h"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -87,6 +88,26 @@ static int cmd_taps(const Args &a) {
     return 0;
 }
 
+static int cmd_profile(const Args &a) {
+    Gpu g(a.metallib);
+    Kim kim(g, a.weights);
+    SafeTensors taps(a.pos.at(1));
+    const uint32_t len = uint32_t(taps.get("input").shape[1]);
+    std::vector<float> out;
+    for (int i = 0; i < 2; ++i) kim.forward(taps.f32("input"), len, out);
+    double plain = 0;
+    for (int i = 0; i < 3; ++i) plain += kim.forward(taps.f32("input"), len, out);
+    g.profile = true;
+    kim.forward(taps.f32("input"), len, out);
+    double tot = 0;
+    std::vector<std::pair<double, std::string>> v;
+    for (auto &kv : g.prof) { v.push_back({kv.second.second, kv.first}); tot += kv.second.second; }
+    std::sort(v.rbegin(), v.rend());
+    printf("one chunk, plain forward %.1f ms (mean of 3); per-dispatch commits sum %.1f ms\n", plain / 3 * 1e3, tot * 1e3);
+    for (auto &e : v) printf("  %-16s %4d calls %8.2f ms  %5.1f%%\n", e.second.c_str(), g.prof[e.second].first, e.first * 1e3, 100 * e.first / tot);
+    return 0;
+}
+
 // audio-separator MDXC path for kim: peak-normalise to 0.9, chunks of 485100 with step = chunk, tail chunk at
 // len - chunk, Hamming-weighted average where chunks overlap, peak-normalise the vocals to 0.9.
 static int cmd_separate(const Args &a) {
@@ -163,6 +184,7 @@ int main(int argc, char **argv) {
         if (a.pos.empty()) { fprintf(stderr, "usage: melband separate IN.wav OUT.wav | taps TAPS.safetensors [--weights W] [--metallib M]\n"); }
         else if (a.pos[0] == "taps" && a.pos.size() == 2) rc = cmd_taps(a);
         else if (a.pos[0] == "separate" && a.pos.size() == 3) rc = cmd_separate(a);
+        else if (a.pos[0] == "profile" && a.pos.size() == 2) rc = cmd_profile(a);
         else fprintf(stderr, "bad arguments\n");
     } catch (const std::exception &e) {
         fprintf(stderr, "melband: %s\n", e.what());
