@@ -76,3 +76,7 @@ Cost per audio minute without chunk overlap: Mamba projections ~20 TFLOP (small 
 at full resolution dominates). Measured on M5 Max: exp2 3.7 T/s (fp32 = fp16), FMA 6.5 T/s, fp16 matmul2d
 47-55 TFLOP/s, int8 68-102 TOP/s. Realistic exact floor ~1-1.3 s per audio minute; the Space's 50% overlap
 doubles it.
+- 2026-11-07 RE-USE v0: all stages native (`kernels/reuse.metal`, `src/reuse.cpp`), `melband restore IN OUT [--hop 0.5]`,
+  `melband reuse-taps TAPS` (parity vs `tools/reuse_reference.py`). One 10 s chunk: 436 ms GPU; per-kernel
+  (`MELBAND_PROFILE=1`): fused Mamba 314 ms (60 calls, 5.2 ms each, ~3x off the ALU floor), ln_combine 60 ms,
+  conv3x3 34 ms (~44 TFLOP/s), IN stats/apply ~22 ms, direct-DFT STFT/iSTFT 6 ms each.
