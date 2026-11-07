@@ -149,3 +149,12 @@ No int8 / half-scan defaults; anything that loses parity stays opt-in. Checkpoin
   ~35, x_proj/out ~30, loads/conv/LN/barriers ~75), conv3x3 34 (~48 TFLOP/s), IN stats/apply ~18, forward DFT 6.
   Small exact items left: FFT forward STFT (~5 ms), IN stats in the conv epilogue (~4 ms), conv epilogue via library
   store (~3 ms). Kim (~107 ms per chunk): attention 22.7 + 4, GEMMs ~75 (70-80% of probe peak), norms ~10.
+- 2026-11-07 RE-USE search for the owner's "< 1 s per audio minute": web (past 90 days) has no published way to cut
+  Mamba-1 selective-scan arithmetic; fp32 matmul2d is reduced-precision internally (Rigel 2606.12765 on M4 Max;
+  confirmed here: forward GEMM STFT 67 dB). Fused Mamba ablation (per chunk): full 257 ms = scan 101 + in_proj/x_proj 67
+  + out/Wxsum ~35 + conv/LN/loads/barriers ~50: the parts add, nothing overlaps. Tried for overlap: 2 GPU queues with
+  independent chunks (-3.5%), warp specialisation (2x slower), ping-pong two-team schedule (1.65x slower, offset helps
+  only 6% vs lockstep), lower threadgroup memory (no change), 4-way partial sums in y (same speed: scan is
+  throughput-bound, ~exp 0.48 + FMA 1.1 ms per call). Floor with an exact fp32 scan: ~100 ms per 10 s chunk for the scan
+  alone (0.6 s per audio minute); with the rest of the network at today's cost the chunk is ~300 ms (1.8 s/min
+  standalone, ~2.3 sustained).
