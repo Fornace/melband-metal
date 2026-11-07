@@ -7,6 +7,8 @@
 #include "safetensors.h"
 #include "wav.h"
 #include <algorithm>
+#include <thread>
+#include <memory>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -334,6 +336,25 @@ static int cmd_clean(const Args &a) {
     return 0;
 }
 
+// throughput with N independent GPU queues (one ReUse each) running chunks concurrently from N threads
+static int cmd_reuse_conc(const Args &a) {
+    const int n = std::stoi(a.pos.at(1)), per = 6;
+    Wav w = read_wav(a.pos.at(2));
+    std::vector<float> mono(ReUse::kChunk);
+    for (size_t i = 0; i < ReUse::kChunk; ++i) mono[i] = w.channels == 1 ? w.data[i] : 0.70710678f * (w.data[i * w.channels] + w.data[i * w.channels + 1]);
+    std::vector<std::unique_ptr<Gpu>> gs;
+    std::vector<std::unique_ptr<ReUse>> rs;
+    for (int i = 0; i < n; ++i) { gs.emplace_back(new Gpu(a.metallib)); rs.emplace_back(new ReUse(*gs.back(), a.reuse_weights)); }
+    for (int i = 0; i < n; ++i) { std::vector<float> o; rs[i]->forward(mono.data(), ReUse::kChunk, o); }
+    auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::thread> th;
+    for (int i = 0; i < n; ++i) th.emplace_back([&, i] { NS::AutoreleasePool *pool = NS::AutoreleasePool::alloc()->init(); std::vector<float> o; for (int k = 0; k < per; ++k) rs[i]->forward(mono.data(), ReUse::kChunk, o); pool->release(); });
+    for (auto &t : th) t.join();
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    printf("%d queues x %d chunks: %.3f s, %.1f ms per chunk\n", n, per, s, s / (n * per) * 1e3);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     NS::AutoreleasePool *pool = NS::AutoreleasePool::alloc()->init();
     int rc = 2;
@@ -346,6 +367,7 @@ int main(int argc, char **argv) {
         else if (a.pos[0] == "reuse-taps" && a.pos.size() == 2) rc = cmd_reuse_taps(a);
         else if (a.pos[0] == "restore" && a.pos.size() == 3) rc = cmd_restore(a);
         else if (a.pos[0] == "clean" && a.pos.size() == 3) rc = cmd_clean(a);
+        else if (a.pos[0] == "reuse-conc" && a.pos.size() == 3) rc = cmd_reuse_conc(a);
         else fprintf(stderr, "bad arguments\n");
     } catch (const std::exception &e) {
         fprintf(stderr, "melband: %s\n", e.what());
