@@ -95,3 +95,20 @@ doubles it.
   here). Chunking is not a free knob: hop 0.9 vs 0.5 outputs differ (SNR 12.9 dB overall, per-second median 26.9,
   p10 7.0, min -38.7 dB), so keep the Space's 0.5 unless the owner listens and accepts another.
 - `melband clean IN OUT` runs kim (audio-separator settings) -> mono 0.70710678(L+R) -> RE-USE in one process.
+
+## Push plan (owner, 2026-11-07: "use everything else too. you have a goal, reach it")
+
+Goals: kim <= 0.21 s per audio minute (2x htdemucs' 0.42); RE-USE faster than kim's 0.77 s/min. Quantized paths
+are allowed as candidates; each must report parity vs the exact path and go to the owner's ears before it becomes the
+default. Low-precision matmul2d on M5 Max (kim shapes, 64x128 tiles, 4 SG): fp16 58-61 TFLOP/s (fp16 out), int8
+66-103 TOP/s (int32 out; 103 when K=1536), fp8 e4m3 ~65, fp4 e2m1 ~56, fp16 x int4 ~59: only int8 is a compute win.
+Block-scaled operands exist in the MPP impl (scale datatype + block sizes, e8m0) but the public API for attaching
+scales is not mapped yet.
+
+Order (gain per effort):
+1. RE-USE: fold the LN combine into the Mamba pass (P half / fused), FFT STFT/iSTFT, IN stats in conv epilogues,
+   scan/matmul overlap by simdgroup specialisation, int8 convs and Mamba projections, half-scan only if listening
+   accepts it.
+2. kim: W8A8 int8 GEMMs (rmsnorm emits int8 + per-row scale for QKV/FF1/mask-in; tanh outputs fixed scale 1/127;
+   GELU and attention outputs block-scaled along K), norm fusion, gates into QKV, int8 QK attention.
+3. Both: ANE (Core AI) for a slice of work in parallel with the GPU if the GPU path stalls short of the goal.

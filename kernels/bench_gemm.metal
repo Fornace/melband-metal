@@ -81,3 +81,23 @@ template [[host_name("probe_relaxed_64x128_4")]] kernel void probe_relaxed<64, 1
 template [[host_name("probe_i8_64x128_4")]] kernel void probe_i8<64, 128, 4>(device char *, device char *, device int *, constant GemmP &, uint2);
 template [[host_name("probe_i8_128x128_4")]] kernel void probe_i8<128, 128, 4>(device char *, device char *, device int *, constant GemmP &, uint2);
 template [[host_name("probe_i8_128x128_8")]] kernel void probe_i8<128, 128, 8>(device char *, device char *, device int *, constant GemmP &, uint2);
+
+template <typename TA, typename TB, typename TC, int TM, int TN, int SG>
+kernel void probe_t(device uchar *A [[buffer(0)]], device uchar *B [[buffer(1)]], device uchar *C [[buffer(2)]],
+                    constant GemmP &p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]]) {
+    using TTA = tensor<device TA, dextents<int32_t, 2>, tensor_inline>;
+    using TTB = tensor<device TB, dextents<int32_t, 2>, tensor_inline>;
+    using TTC = tensor<device TC, dextents<int32_t, 2>, tensor_inline>;
+    TTA tA((typename TTA::data_handle_type)A, dextents<int32_t, 2>(p.K, p.M), array<int32_t, 2>{1, int(p.lda)});
+    TTB tB((typename TTB::data_handle_type)B, dextents<int32_t, 2>(p.N, p.K), array<int32_t, 2>{1, int(p.ldb)});
+    TTC tC((typename TTC::data_handle_type)C, dextents<int32_t, 2>(p.N, p.M), array<int32_t, 2>{1, int(p.ldc)});
+    constexpr auto d = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent));
+    matmul2d<d, execution_simdgroups<SG>> op;
+    auto mA = tA.slice(0, int(tg.y) * TM); auto mB = tB.slice(int(tg.x) * TN, 0); auto mC = tC.slice(int(tg.x) * TN, int(tg.y) * TM);
+    op.run(mA, mB, mC);
+}
+template [[host_name("probe_fp8_64x128_4")]] kernel void probe_t<metal_fp8_e4m3_format, metal_fp8_e4m3_format, half, 64, 128, 4>(device uchar *, device uchar *, device uchar *, constant GemmP &, uint2);
+template [[host_name("probe_fp4_64x128_4")]] kernel void probe_t<metal_fp4_e2m1_format, metal_fp4_e2m1_format, half, 64, 128, 4>(device uchar *, device uchar *, device uchar *, constant GemmP &, uint2);
+template [[host_name("probe_h_i4_64x128_4")]] kernel void probe_t<half, int4b_format, half, 64, 128, 4>(device uchar *, device uchar *, device uchar *, constant GemmP &, uint2);
+template [[host_name("probe_i8h_64x128_4")]] kernel void probe_t<int8_t, int8_t, int32_t, 64, 128, 4>(device uchar *, device uchar *, device uchar *, constant GemmP &, uint2);
+template [[host_name("probe_hh_64x128_4")]] kernel void probe_t<half, half, half, 64, 128, 4>(device uchar *, device uchar *, device uchar *, constant GemmP &, uint2);
