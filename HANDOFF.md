@@ -80,3 +80,18 @@ doubles it.
   `melband reuse-taps TAPS` (parity vs `tools/reuse_reference.py`). One 10 s chunk: 436 ms GPU; per-kernel
   (`MELBAND_PROFILE=1`): fused Mamba 314 ms (60 calls, 5.2 ms each, ~3x off the ALU floor), ln_combine 60 ms,
   conv3x3 34 ms (~44 TFLOP/s), IN stats/apply ~22 ms, direct-DFT STFT/iSTFT 6 ms each.
+- 2026-11-07 RE-USE parity: end to end vs PyTorch fp32 CPU 47.0 dB (the sibling's MPS port is 53.7 dB vs the same
+  reference); with the reference STFT fed in (`RU_TEACHER=1`) every stage 55-74 dB, output 67.2 dB, so the kernels
+  are exact to fp16 level and the end-to-end gap is the phase feature (angle near +-pi flips with FFT rounding).
+- Fix: Mamba scan output y overflowed fp16 on some chunks (whole-chunk NaN from block ~2 on, first seen at 117 s of
+  the Il Post file); y is now staged as bfloat16 for the out matmul (parity 47.21 -> 46.97 dB).
+- Mamba kernel history (one 10 s chunk, 60 calls): v1 16-row blocks 312 ms (in_proj 123, scan 122); v2 32 rows with
+  z in device scratch 403 ms (scattered device stores); v3 32 rows, x and z in two phases through one threadgroup
+  buffer 255 ms (in_proj 48, scan ~120) = default `ru_mamba3`; v4 half-precision scan 238 ms but teacher-forced
+  output 47.9 dB instead of 67.2: rejected. Variants stay in the metallib for ablation (RU_MAMBA_V1/V2, RU_HALF_SCAN,
+  RU_SKIP bitmask).
+- Speed: ~330 ms per 10 s chunk (~358 ms late in a sustained run). 10 min of kim output: hop 0.9 2.33 s per audio
+  minute, hop 0.5 (the Space) 4.59 s/min; sibling's MPS port 23 s/min (short clips = one chunk each, ~2.0 s/min
+  here). Chunking is not a free knob: hop 0.9 vs 0.5 outputs differ (SNR 12.9 dB overall, per-second median 26.9,
+  p10 7.0, min -38.7 dB), so keep the Space's 0.5 unless the owner listens and accepts another.
+- `melband clean IN OUT` runs kim (audio-separator settings) -> mono 0.70710678(L+R) -> RE-USE in one process.

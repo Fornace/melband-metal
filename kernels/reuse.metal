@@ -197,6 +197,7 @@ kernel void ru_conv_stride(device half *src [[buffer(0)]], device half *wt [[buf
 #define MW_WCOMB 117760
 #define MW_SIZE 150528
 
+template <int MODE>   // 0 full; 1 skip scan; 2 skip matmuls (timing probes only)
 kernel void ru_mamba(device const float *x [[buffer(0)]], device const uchar *wts [[buffer(1)]], device float *P [[buffer(2)]],
                      constant RuMambaP &p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
                      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
@@ -242,7 +243,7 @@ kernel void ru_mamba(device const float *x [[buffer(0)]], device const uchar *wt
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // 2. in_proj: [16 x 64] x [64 x 512]; simdgroup sg computes columns [64 sg, 64 sg + 64)
-        {
+        if (MODE != 2 && !(p.flags & 1)) {
             constexpr auto dsc = matmul2d_descriptor(RU_BLK, 64, 64);
             matmul2d<dsc, execution_simdgroup> op;
             tensor<threadgroup float, extents<int32_t, 64, RU_BLK>, tensor_inline> A(xt, extents<int32_t, 64, RU_BLK>(), array<int32_t, 2>{1, 64});
@@ -269,7 +270,7 @@ kernel void ru_mamba(device const float *x [[buffer(0)]], device const uchar *wt
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // 4. x_proj: [16 x 256] x [256 x 48] on simdgroups 0..2
-        if (sg < 3) {
+        if (MODE != 2 && !(p.flags & 2) && sg < 3) {
             constexpr auto dsc = matmul2d_descriptor(RU_BLK, 16, 256);
             matmul2d<dsc, execution_simdgroup> op;
             tensor<threadgroup half, extents<int32_t, 256, RU_BLK>, tensor_inline> A(xz, extents<int32_t, 256, RU_BLK>(), array<int32_t, 2>{1, 512});
@@ -285,7 +286,9 @@ kernel void ru_mamba(device const float *x [[buffer(0)]], device const uchar *wt
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // 5. selective scan over the block; y * silu(z) written over u
-        for (uint k = 0; k < nvalid; ++k) {
+        #pragma unroll
+        for (uint k = 0; k < RU_BLK; ++k) {
+            if (MODE == 1 || k >= nvalid || (p.flags & 4)) break;
             threadgroup const float *r = dbl + k * RU_XP;
             float dt = fma(r[0], wdt.x, fma(r[1], wdt.y, fma(r[2], wdt.z, fma(r[3], wdt.w, bdt))));
             dt = dt > 20.0f ? dt : precise::log(1.0f + precise::exp(dt));
@@ -304,7 +307,7 @@ kernel void ru_mamba(device const float *x [[buffer(0)]], device const uchar *wt
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // 6. P_dir = y @ (W_op_dir W_out)^T : [16 x 256] x [256 x 64] on simdgroups 0..3
-        if (sg < 4) {
+        if (MODE != 2 && !(p.flags & 8) && sg < 4) {
             constexpr auto dsc = matmul2d_descriptor(RU_BLK, 16, 256);
             matmul2d<dsc, execution_simdgroup> op;
             tensor<threadgroup half, extents<int32_t, 256, RU_BLK>, tensor_inline> A(xz, extents<int32_t, 256, RU_BLK>(), array<int32_t, 2>{1, 512});
@@ -324,6 +327,10 @@ kernel void ru_mamba(device const float *x [[buffer(0)]], device const uchar *wt
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+template [[host_name("ru_mamba")]] kernel void ru_mamba<0>(device const float *, device const uchar *, device float *, constant RuMambaP &, uint2, uint, uint);
+template [[host_name("ru_mamba_noscan")]] kernel void ru_mamba<1>(device const float *, device const uchar *, device float *, constant RuMambaP &, uint2, uint, uint);
+template [[host_name("ru_mamba_nomm")]] kernel void ru_mamba<2>(device const float *, device const uchar *, device float *, constant RuMambaP &, uint2, uint, uint);
 
 // x += LayerNorm(P_fw + P_bw + Wxsum x + b_op); one simdgroup per token, 2 channels per lane
 kernel void ru_ln_combine(device float *x [[buffer(0)]], device const float *P [[buffer(1)]], device const float *wxs [[buffer(2)]],
@@ -492,4 +499,441 @@ kernel void ru_ola(device const float *frames [[buffer(0)]], device const float 
         env += win[k] * win[k];
     }
     out[n] = env > 1e-11f ? acc / env : 0.0f;
+}
+
+// ---------------------------------------------------------------- Mamba v2: 32-position blocks, z through a cache-resident scratch
+#define M2_R 32
+kernel void ru_mamba2(device const float *x [[buffer(0)]], device const uchar *wts [[buffer(1)]], device float *P [[buffer(2)]],
+                      device half *zs [[buffer(3)]], constant RuMambaP &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half xt[M2_R * RU_C];          // 4 KB
+    threadgroup half xb[M2_R * RU_DI];         // 16 KB: x part -> u -> y
+    threadgroup float dbl[M2_R * RU_XP];       // 6 KB
+    const uint seq = tg.x, dir = tg.y;
+    device const uchar *w = wts + ulong(dir) * MW_SIZE;
+    device half *w_in = (device half *)(w + MW_WIN);
+    device half *w_x = (device half *)(w + MW_WX);
+    device half *w_comb = (device half *)(w + MW_WCOMB);
+    device float *Pd = P + ulong(dir) * ulong(p.nseq) * p.L * RU_C;
+    device half *z = zs + (ulong(dir) * p.nseq + seq) * (M2_R * RU_DI);
+
+    const uint d = tid;
+    float h[RU_DS], a2d[RU_DS];
+    for (uint n = 0; n < RU_DS; ++n) { h[n] = 0.0f; a2d[n] = ((device const float *)(w + MW_A2))[d * RU_DS + n]; }
+    const float4 cw = *(device const float4 *)(w + MW_CONVW + d * 16);
+    const float4 wdt = *(device const float4 *)(w + MW_WDT + d * 16);
+    const float cb = ((device const float *)(w + MW_CONVB))[d], bdt = ((device const float *)(w + MW_BDT))[d];
+    const float Dd = ((device const float *)(w + MW_D))[d];
+    float hx0 = 0.0f, hx1 = 0.0f, hx2 = 0.0f;
+    const ulong row0 = ulong(seq) * p.base_stride;
+    const uint L = p.L;
+    for (uint blk = 0; blk * M2_R < L; ++blk) {
+        const uint nvalid = min(uint(M2_R), L - blk * M2_R);
+        for (uint e = tid; e < M2_R * RU_C / 4; e += 256) {
+            const uint k = e >> 4, c4 = e & 15;
+            float4 v = 0.0f;
+            if (k < nvalid) {
+                const uint l = blk * M2_R + k, pos = dir ? L - 1 - l : l;
+                v = *(device const float4 *)(x + (row0 + ulong(pos) * p.seq_stride) * RU_C + c4 * 4);
+            }
+            *(threadgroup half4 *)(xt + k * RU_C + c4 * 4) = half4(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!(p.flags & 1)) {   // in_proj: SG 0..3 -> x part (threadgroup), SG 4..7 -> z part (scratch); 32 x 64 each
+            constexpr auto dsc = matmul2d_descriptor(M2_R, 64, 64);
+            matmul2d<dsc, execution_simdgroup> op;
+            tensor<threadgroup half, extents<int32_t, 64, M2_R>, tensor_inline> A(xt, extents<int32_t, 64, M2_R>(), array<int32_t, 2>{1, 64});
+            tensor<device half, extents<int32_t, 64, 64>, tensor_inline> B(w_in + sg * 64, extents<int32_t, 64, 64>(), array<int32_t, 2>{1, 512});
+            auto cT = op.template get_destination_cooperative_tensor<decltype(A), decltype(B), float>();
+            op.run(A, B, cT);
+            #pragma unroll
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (!cT.is_valid_element(i)) continue;
+                auto idx = cT.get_multidimensional_index(i);
+                const uint col = (sg & 3) * 64 + idx[0];
+                if (sg < 4) xb[idx[1] * RU_DI + col] = half(cT[i]);
+                else z[idx[1] * RU_DI + col] = half(cT[i]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        float u[M2_R];
+        for (uint k = 0; k < M2_R; ++k) {
+            const float xv = float(xb[k * RU_DI + d]);
+            const float cv = fma(cw.x, hx0, fma(cw.y, hx1, fma(cw.z, hx2, fma(cw.w, xv, cb))));
+            hx0 = hx1; hx1 = hx2; hx2 = xv;
+            const float uv = cv / (1.0f + fast::exp(-cv));
+            u[k] = uv;
+            xb[k * RU_DI + d] = half(uv);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!(p.flags & 2) && sg < 6) {   // x_proj: 6 simdgroups = 2 row halves x 3 column groups of 16
+            constexpr auto dsc = matmul2d_descriptor(16, 16, 256);
+            matmul2d<dsc, execution_simdgroup> op;
+            const uint r0 = (sg / 3) * 16, c0 = (sg % 3) * 16;
+            tensor<threadgroup half, extents<int32_t, 256, 16>, tensor_inline> A(xb + r0 * RU_DI, extents<int32_t, 256, 16>(), array<int32_t, 2>{1, RU_DI});
+            tensor<device half, extents<int32_t, 16, 256>, tensor_inline> B(w_x + c0, extents<int32_t, 16, 256>(), array<int32_t, 2>{1, RU_XP});
+            auto cT = op.template get_destination_cooperative_tensor<decltype(A), decltype(B), float>();
+            op.run(A, B, cT);
+            #pragma unroll
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (!cT.is_valid_element(i)) continue;
+                auto idx = cT.get_multidimensional_index(i);
+                dbl[(r0 + idx[1]) * RU_XP + c0 + idx[0]] = cT[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint k = 0; k < M2_R; ++k) {
+            if (k >= nvalid || (p.flags & 4)) break;
+            threadgroup const float4 *r = (threadgroup const float4 *)(dbl + k * RU_XP);
+            const float4 dr = r[0];
+            float dt = fma(dr.x, wdt.x, fma(dr.y, wdt.y, fma(dr.z, wdt.z, fma(dr.w, wdt.w, bdt))));
+            dt = dt > 20.0f ? dt : precise::log(1.0f + precise::exp(dt));
+            const float dtu = dt * u[k];
+            float y = 0.0f;
+            #pragma unroll
+            for (uint q = 0; q < 4; ++q) {
+                const float4 Bq = r[1 + q], Cq = r[5 + q];
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    const uint n = q * 4 + j;
+                    const float dA = fast::exp2(dt * a2d[n]);
+                    h[n] = fma(dA, h[n], dtu * Bq[j]);
+                    y = fma(Cq[j], h[n], y);
+                }
+            }
+            y = fma(u[k], Dd, y);
+            const float zv = float(z[k * RU_DI + d]);
+            y *= zv / (1.0f + fast::exp(-zv));
+            xb[k * RU_DI + d] = half(y);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!(p.flags & 8)) {   // out: 8 simdgroups = 2 row halves x 4 column groups of 16
+            constexpr auto dsc = matmul2d_descriptor(16, 16, 256);
+            matmul2d<dsc, execution_simdgroup> op;
+            const uint r0 = (sg / 4) * 16, c0 = (sg % 4) * 16;
+            tensor<threadgroup half, extents<int32_t, 256, 16>, tensor_inline> A(xb + r0 * RU_DI, extents<int32_t, 256, 16>(), array<int32_t, 2>{1, RU_DI});
+            tensor<device half, extents<int32_t, 16, 256>, tensor_inline> B(w_comb + c0, extents<int32_t, 16, 256>(), array<int32_t, 2>{1, 64});
+            auto cT = op.template get_destination_cooperative_tensor<decltype(A), decltype(B), float>();
+            op.run(A, B, cT);
+            #pragma unroll
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (!cT.is_valid_element(i)) continue;
+                auto idx = cT.get_multidimensional_index(i);
+                const uint k = r0 + idx[1];
+                if (k >= nvalid) continue;
+                const uint l = blk * M2_R + k, pos = dir ? L - 1 - l : l;
+                Pd[(row0 + ulong(pos) * p.seq_stride) * RU_C + c0 + idx[0]] = cT[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void ru_mamba3(device const float *x [[buffer(0)]], device const uchar *wts [[buffer(1)]], device float *P [[buffer(2)]],
+                      device half *zs [[buffer(3)]], constant RuMambaP &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half xt[M2_R * RU_C];          // 4 KB
+    threadgroup half xb[M2_R * RU_DI];         // 16 KB: x part -> u -> y
+    threadgroup float dbl[M2_R * RU_XP];       // 6 KB
+    threadgroup bfloat *yb = (threadgroup bfloat *)xb;   // y reuses the u/z buffer in bfloat (fp16 can overflow)
+    const uint seq = tg.x, dir = tg.y;
+    device const uchar *w = wts + ulong(dir) * MW_SIZE;
+    device half *w_in = (device half *)(w + MW_WIN);
+    device half *w_x = (device half *)(w + MW_WX);
+    device half *w_comb = (device half *)(w + MW_WCOMB);
+    device float *Pd = P + ulong(dir) * ulong(p.nseq) * p.L * RU_C;
+
+    const uint d = tid;
+    float h[RU_DS], a2d[RU_DS];
+    for (uint n = 0; n < RU_DS; ++n) { h[n] = 0.0f; a2d[n] = ((device const float *)(w + MW_A2))[d * RU_DS + n]; }
+    const float4 cw = *(device const float4 *)(w + MW_CONVW + d * 16);
+    const float4 wdt = *(device const float4 *)(w + MW_WDT + d * 16);
+    const float cb = ((device const float *)(w + MW_CONVB))[d], bdt = ((device const float *)(w + MW_BDT))[d];
+    const float Dd = ((device const float *)(w + MW_D))[d];
+    float hx0 = 0.0f, hx1 = 0.0f, hx2 = 0.0f;
+    const ulong row0 = ulong(seq) * p.base_stride;
+    const uint L = p.L;
+    for (uint blk = 0; blk * M2_R < L; ++blk) {
+        const uint nvalid = min(uint(M2_R), L - blk * M2_R);
+        for (uint e = tid; e < M2_R * RU_C / 4; e += 256) {
+            const uint k = e >> 4, c4 = e & 15;
+            float4 v = 0.0f;
+            if (k < nvalid) {
+                const uint l = blk * M2_R + k, pos = dir ? L - 1 - l : l;
+                v = *(device const float4 *)(x + (row0 + ulong(pos) * p.seq_stride) * RU_C + c4 * 4);
+            }
+            *(threadgroup half4 *)(xt + k * RU_C + c4 * 4) = half4(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!(p.flags & 1)) {   // in_proj x part: 8 simdgroups x 32 columns
+            constexpr auto dsc = matmul2d_descriptor(M2_R, 32, 64);
+            matmul2d<dsc, execution_simdgroup> op;
+            tensor<threadgroup half, extents<int32_t, 64, M2_R>, tensor_inline> A(xt, extents<int32_t, 64, M2_R>(), array<int32_t, 2>{1, 64});
+            tensor<device half, extents<int32_t, 32, 64>, tensor_inline> B(w_in + sg * 32, extents<int32_t, 32, 64>(), array<int32_t, 2>{1, 512});
+            auto cT = op.template get_destination_cooperative_tensor<decltype(A), decltype(B), float>();
+            op.run(A, B, cT);
+            #pragma unroll
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (!cT.is_valid_element(i)) continue;
+                auto idx = cT.get_multidimensional_index(i);
+                xb[idx[1] * RU_DI + sg * 32 + idx[0]] = half(cT[i]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float u[M2_R];
+        for (uint k = 0; k < M2_R; ++k) {
+            const float xv = float(xb[k * RU_DI + d]);
+            const float cv = fma(cw.x, hx0, fma(cw.y, hx1, fma(cw.z, hx2, fma(cw.w, xv, cb))));
+            hx0 = hx1; hx1 = hx2; hx2 = xv;
+            const float uv = cv / (1.0f + fast::exp(-cv));
+            u[k] = uv;
+            xb[k * RU_DI + d] = half(uv);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!(p.flags & 2) && sg < 6) {   // x_proj: 6 simdgroups = 2 row halves x 3 column groups of 16
+            constexpr auto dsc = matmul2d_descriptor(16, 16, 256);
+            matmul2d<dsc, execution_simdgroup> op;
+            const uint r0 = (sg / 3) * 16, c0 = (sg % 3) * 16;
+            tensor<threadgroup half, extents<int32_t, 256, 16>, tensor_inline> A(xb + r0 * RU_DI, extents<int32_t, 256, 16>(), array<int32_t, 2>{1, RU_DI});
+            tensor<device half, extents<int32_t, 16, 256>, tensor_inline> B(w_x + c0, extents<int32_t, 16, 256>(), array<int32_t, 2>{1, RU_XP});
+            auto cT = op.template get_destination_cooperative_tensor<decltype(A), decltype(B), float>();
+            op.run(A, B, cT);
+            #pragma unroll
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (!cT.is_valid_element(i)) continue;
+                auto idx = cT.get_multidimensional_index(i);
+                dbl[(r0 + idx[1]) * RU_XP + c0 + idx[0]] = cT[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!(p.flags & 1)) {   // in_proj z part over u (u lives in registers now)
+            constexpr auto dsc = matmul2d_descriptor(M2_R, 32, 64);
+            matmul2d<dsc, execution_simdgroup> op;
+            tensor<threadgroup half, extents<int32_t, 64, M2_R>, tensor_inline> A(xt, extents<int32_t, 64, M2_R>(), array<int32_t, 2>{1, 64});
+            tensor<device half, extents<int32_t, 32, 64>, tensor_inline> B(w_in + 256 + sg * 32, extents<int32_t, 32, 64>(), array<int32_t, 2>{1, 512});
+            auto cT = op.template get_destination_cooperative_tensor<decltype(A), decltype(B), float>();
+            op.run(A, B, cT);
+            #pragma unroll
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (!cT.is_valid_element(i)) continue;
+                auto idx = cT.get_multidimensional_index(i);
+                xb[idx[1] * RU_DI + sg * 32 + idx[0]] = half(cT[i]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint k = 0; k < M2_R; ++k) {
+            if (k >= nvalid || (p.flags & 4)) break;
+            threadgroup const float4 *r = (threadgroup const float4 *)(dbl + k * RU_XP);
+            const float4 dr = r[0];
+            float dt = fma(dr.x, wdt.x, fma(dr.y, wdt.y, fma(dr.z, wdt.z, fma(dr.w, wdt.w, bdt))));
+            dt = dt > 20.0f ? dt : precise::log(1.0f + precise::exp(dt));
+            const float dtu = dt * u[k];
+            float y = 0.0f;
+            #pragma unroll
+            for (uint q = 0; q < 4; ++q) {
+                const float4 Bq = r[1 + q], Cq = r[5 + q];
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    const uint n = q * 4 + j;
+                    const float dA = fast::exp2(dt * a2d[n]);
+                    h[n] = fma(dA, h[n], dtu * Bq[j]);
+                    y = fma(Cq[j], h[n], y);
+                }
+            }
+            y = fma(u[k], Dd, y);
+            const float zv = float(xb[k * RU_DI + d]);
+            y *= zv / (1.0f + fast::exp(-zv));
+            yb[k * RU_DI + d] = bfloat(y);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!(p.flags & 8)) {   // out: 8 simdgroups = 2 row halves x 4 column groups of 16
+            constexpr auto dsc = matmul2d_descriptor(16, 16, 256);
+            matmul2d<dsc, execution_simdgroup> op;
+            const uint r0 = (sg / 4) * 16, c0 = (sg % 4) * 16;
+            tensor<threadgroup bfloat, extents<int32_t, 256, 16>, tensor_inline> A(yb + r0 * RU_DI, extents<int32_t, 256, 16>(), array<int32_t, 2>{1, RU_DI});
+            tensor<device half, extents<int32_t, 16, 256>, tensor_inline> B(w_comb + c0, extents<int32_t, 16, 256>(), array<int32_t, 2>{1, 64});
+            auto cT = op.template get_destination_cooperative_tensor<decltype(A), decltype(B), float>();
+            op.run(A, B, cT);
+            #pragma unroll
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (!cT.is_valid_element(i)) continue;
+                auto idx = cT.get_multidimensional_index(i);
+                const uint k = r0 + idx[1];
+                if (k >= nvalid) continue;
+                const uint l = blk * M2_R + k, pos = dir ? L - 1 - l : l;
+                Pd[(row0 + ulong(pos) * p.seq_stride) * RU_C + c0 + idx[0]] = cT[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void ru_mamba4(device const float *x [[buffer(0)]], device const uchar *wts [[buffer(1)]], device float *P [[buffer(2)]],
+                      device half *zs [[buffer(3)]], constant RuMambaP &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half xt[M2_R * RU_C];          // 4 KB
+    threadgroup half xb[M2_R * RU_DI];         // 16 KB: x part -> u -> y
+    threadgroup float dbl[M2_R * RU_XP];       // 6 KB
+    const uint seq = tg.x, dir = tg.y;
+    device const uchar *w = wts + ulong(dir) * MW_SIZE;
+    device half *w_in = (device half *)(w + MW_WIN);
+    device half *w_x = (device half *)(w + MW_WX);
+    device half *w_comb = (device half *)(w + MW_WCOMB);
+    device float *Pd = P + ulong(dir) * ulong(p.nseq) * p.L * RU_C;
+
+    const uint d = tid;
+    half2 h2[8];
+    float2 a2p[8];
+    for (uint q = 0; q < 8; ++q) { h2[q] = half2(0.0h); a2p[q] = *(device const float2 *)(w + MW_A2 + (d * RU_DS + 2 * q) * 4); }
+    const float4 cw = *(device const float4 *)(w + MW_CONVW + d * 16);
+    const float4 wdt = *(device const float4 *)(w + MW_WDT + d * 16);
+    const float cb = ((device const float *)(w + MW_CONVB))[d], bdt = ((device const float *)(w + MW_BDT))[d];
+    const float Dd = ((device const float *)(w + MW_D))[d];
+    float hx0 = 0.0f, hx1 = 0.0f, hx2 = 0.0f;
+    const ulong row0 = ulong(seq) * p.base_stride;
+    const uint L = p.L;
+    for (uint blk = 0; blk * M2_R < L; ++blk) {
+        const uint nvalid = min(uint(M2_R), L - blk * M2_R);
+        for (uint e = tid; e < M2_R * RU_C / 4; e += 256) {
+            const uint k = e >> 4, c4 = e & 15;
+            float4 v = 0.0f;
+            if (k < nvalid) {
+                const uint l = blk * M2_R + k, pos = dir ? L - 1 - l : l;
+                v = *(device const float4 *)(x + (row0 + ulong(pos) * p.seq_stride) * RU_C + c4 * 4);
+            }
+            *(threadgroup half4 *)(xt + k * RU_C + c4 * 4) = half4(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!(p.flags & 1)) {   // in_proj x part: 8 simdgroups x 32 columns
+            constexpr auto dsc = matmul2d_descriptor(M2_R, 32, 64);
+            matmul2d<dsc, execution_simdgroup> op;
+            tensor<threadgroup half, extents<int32_t, 64, M2_R>, tensor_inline> A(xt, extents<int32_t, 64, M2_R>(), array<int32_t, 2>{1, 64});
+            tensor<device half, extents<int32_t, 32, 64>, tensor_inline> B(w_in + sg * 32, extents<int32_t, 32, 64>(), array<int32_t, 2>{1, 512});
+            auto cT = op.template get_destination_cooperative_tensor<decltype(A), decltype(B), float>();
+            op.run(A, B, cT);
+            #pragma unroll
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (!cT.is_valid_element(i)) continue;
+                auto idx = cT.get_multidimensional_index(i);
+                xb[idx[1] * RU_DI + sg * 32 + idx[0]] = half(cT[i]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float u[M2_R];
+        for (uint k = 0; k < M2_R; ++k) {
+            const float xv = float(xb[k * RU_DI + d]);
+            const float cv = fma(cw.x, hx0, fma(cw.y, hx1, fma(cw.z, hx2, fma(cw.w, xv, cb))));
+            hx0 = hx1; hx1 = hx2; hx2 = xv;
+            const float uv = cv / (1.0f + fast::exp(-cv));
+            u[k] = uv;
+            xb[k * RU_DI + d] = half(uv);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!(p.flags & 2) && sg < 6) {   // x_proj: 6 simdgroups = 2 row halves x 3 column groups of 16
+            constexpr auto dsc = matmul2d_descriptor(16, 16, 256);
+            matmul2d<dsc, execution_simdgroup> op;
+            const uint r0 = (sg / 3) * 16, c0 = (sg % 3) * 16;
+            tensor<threadgroup half, extents<int32_t, 256, 16>, tensor_inline> A(xb + r0 * RU_DI, extents<int32_t, 256, 16>(), array<int32_t, 2>{1, RU_DI});
+            tensor<device half, extents<int32_t, 16, 256>, tensor_inline> B(w_x + c0, extents<int32_t, 16, 256>(), array<int32_t, 2>{1, RU_XP});
+            auto cT = op.template get_destination_cooperative_tensor<decltype(A), decltype(B), float>();
+            op.run(A, B, cT);
+            #pragma unroll
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (!cT.is_valid_element(i)) continue;
+                auto idx = cT.get_multidimensional_index(i);
+                dbl[(r0 + idx[1]) * RU_XP + c0 + idx[0]] = cT[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!(p.flags & 1)) {   // in_proj z part over u (u lives in registers now)
+            constexpr auto dsc = matmul2d_descriptor(M2_R, 32, 64);
+            matmul2d<dsc, execution_simdgroup> op;
+            tensor<threadgroup half, extents<int32_t, 64, M2_R>, tensor_inline> A(xt, extents<int32_t, 64, M2_R>(), array<int32_t, 2>{1, 64});
+            tensor<device half, extents<int32_t, 32, 64>, tensor_inline> B(w_in + 256 + sg * 32, extents<int32_t, 32, 64>(), array<int32_t, 2>{1, 512});
+            auto cT = op.template get_destination_cooperative_tensor<decltype(A), decltype(B), float>();
+            op.run(A, B, cT);
+            #pragma unroll
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (!cT.is_valid_element(i)) continue;
+                auto idx = cT.get_multidimensional_index(i);
+                xb[idx[1] * RU_DI + sg * 32 + idx[0]] = half(cT[i]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint k = 0; k < M2_R; ++k) {
+            if (k >= nvalid || (p.flags & 4)) break;
+            threadgroup const float4 *r = (threadgroup const float4 *)(dbl + k * RU_XP);
+            const float4 dr = r[0];
+            float dt = fma(dr.x, wdt.x, fma(dr.y, wdt.y, fma(dr.z, wdt.z, fma(dr.w, wdt.w, bdt))));
+            dt = dt > 20.0f ? dt : precise::log(1.0f + precise::exp(dt));
+            const half dtu = half(dt * u[k]);
+            half2 y2 = half2(0.0h);
+            #pragma unroll
+            for (uint q = 0; q < 4; ++q) {
+                const half4 Bq = half4(r[1 + q]) * dtu, Cq = half4(r[5 + q]);
+                const half2 dA0 = half2(fast::exp2(dt * a2p[2 * q])), dA1 = half2(fast::exp2(dt * a2p[2 * q + 1]));
+                h2[2 * q] = fma(dA0, h2[2 * q], Bq.xy);
+                h2[2 * q + 1] = fma(dA1, h2[2 * q + 1], Bq.zw);
+                y2 = fma(Cq.xy, h2[2 * q], y2);
+                y2 = fma(Cq.zw, h2[2 * q + 1], y2);
+            }
+            float y = float(y2.x) + float(y2.y);
+            y = fma(u[k], Dd, y);
+            const float zv = float(xb[k * RU_DI + d]);
+            y *= zv / (1.0f + fast::exp(-zv));
+            xb[k * RU_DI + d] = half(y);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!(p.flags & 8)) {   // out: 8 simdgroups = 2 row halves x 4 column groups of 16
+            constexpr auto dsc = matmul2d_descriptor(16, 16, 256);
+            matmul2d<dsc, execution_simdgroup> op;
+            const uint r0 = (sg / 4) * 16, c0 = (sg % 4) * 16;
+            tensor<threadgroup half, extents<int32_t, 256, 16>, tensor_inline> A(xb + r0 * RU_DI, extents<int32_t, 256, 16>(), array<int32_t, 2>{1, RU_DI});
+            tensor<device half, extents<int32_t, 16, 256>, tensor_inline> B(w_comb + c0, extents<int32_t, 16, 256>(), array<int32_t, 2>{1, 64});
+            auto cT = op.template get_destination_cooperative_tensor<decltype(A), decltype(B), float>();
+            op.run(A, B, cT);
+            #pragma unroll
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (!cT.is_valid_element(i)) continue;
+                auto idx = cT.get_multidimensional_index(i);
+                const uint k = r0 + idx[1];
+                if (k >= nvalid) continue;
+                const uint l = blk * M2_R + k, pos = dir ? L - 1 - l : l;
+                Pd[(row0 + ulong(pos) * p.seq_stride) * RU_C + c0 + idx[0]] = cT[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// x += LayerNorm(P_fw + P_bw + Wxsum x + b_op); 8 tokens per threadgroup, x rows staged; wxsT [k][c] coalesced
+kernel void ru_ln_combine2(device float *x [[buffer(0)]], device const float *P [[buffer(1)]], device const float *wxsT [[buffer(2)]],
+                           device const float *bop [[buffer(3)]], device const float *lnw [[buffer(4)]], device const float *lnb [[buffer(5)]],
+                           constant RuMambaP &p [[buffer(6)]], uint tg [[threadgroup_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float xs[8][64];
+    const ulong rows = ulong(p.nseq) * p.L;
+    const ulong row = ulong(tg) * 8 + sg;
+    const bool ok = row < rows;
+    device float *xr = x + min(row, rows - 1) * RU_C;
+    const float x0 = xr[lane], x1 = xr[lane + 32];
+    xs[sg][lane] = x0; xs[sg][lane + 32] = x1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!ok) return;
+    float a0 = P[row * RU_C + lane] + P[(rows + row) * RU_C + lane] + bop[lane];
+    float a1 = P[row * RU_C + lane + 32] + P[(rows + row) * RU_C + lane + 32] + bop[lane + 32];
+    for (uint k = 0; k < 64; ++k) {
+        const float xv = xs[sg][k];
+        a0 = fma(wxsT[k * RU_C + lane], xv, a0);
+        a1 = fma(wxsT[k * RU_C + lane + 32], xv, a1);
+    }
+    const float mean = simd_sum(a0 + a1) / 64.0f;
+    const float d0 = a0 - mean, d1 = a1 - mean;
+    const float var = simd_sum(d0 * d0 + d1 * d1) / 64.0f;
+    const float rstd = 1.0f / precise::sqrt(var + 1e-5f);
+    xr[lane] = x0 + fma(d0 * rstd, lnw[lane], lnb[lane]);
+    xr[lane + 32] = x1 + fma(d1 * rstd, lnw[lane + 32], lnb[lane + 32]);
 }

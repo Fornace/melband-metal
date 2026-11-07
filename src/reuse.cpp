@@ -95,6 +95,9 @@ ReUse::ReUse(Gpu &g, const std::string &path) : g_(g) {
             Buf xs = g.alloc(64 * 64 * 4);
             for (int n = 0; n < 64; ++n) for (int k = 0; k < 64; ++k) xs.as<float>()[n * 64 + k] = wop[n * 128 + k] + wop[n * 128 + 64 + k];
             wxs_[blk][m] = xs;
+            Buf xt = g.alloc(64 * 64 * 4);
+            for (int n = 0; n < 64; ++n) for (int k = 0; k < 64; ++k) xt.as<float>()[k * 64 + n] = xs.as<float>()[n * 64 + k];
+            wxsT_[blk][m] = xt;
             bop_[blk][m] = f32buf(pre + ".output_proj.bias", 64);
             lnw_[blk][m] = f32buf(pre + ".norm.weight", 64);
             lnb_[blk][m] = f32buf(pre + ".norm.bias", 64);
@@ -139,6 +142,7 @@ ReUse::ReUse(Gpu &g, const std::string &path) : g_(g) {
     audio_out = g.alloc(size_t(kChunk) * 4);
     part_ = g.alloc(size_t(cdiv(4 * kT2, kRowsPerGroup) + 8) * RU_C * 16);
     ss_ = g.alloc(RU_C * 8);
+    zs_ = g.alloc(size_t(2) * std::max(kT2, kF2) * 32 * RU_DI * 2);
 }
 
 void ReUse::run_norm(const Buf &x, bool half_t, const RuStatsP &sp0, const Norm &n) {
@@ -201,11 +205,16 @@ double ReUse::forward(const float *in, uint32_t len, std::vector<float> &out, co
     const uint32_t rows = T2 * F2;
     for (int blk = 0; blk < 30; ++blk) {
         for (int m = 0; m < 2; ++m) {
-            const RuMambaP mp = m == 0 ? RuMambaP{T2, F2, 1, F2} : RuMambaP{F2, 1, F2, T2};
-            g_.dispatch("ru_mamba", {trunk, mamba_w_[blk][m], P_}, mp, MTL::Size(mp.nseq, 2, 1), MTL::Size(256, 1, 1));
+            static const u32 rflags = getenv("RU_SKIP") ? u32(atoi(getenv("RU_SKIP"))) : 0u;
+            const RuMambaP mp = m == 0 ? RuMambaP{T2, F2, 1, F2, rflags} : RuMambaP{F2, 1, F2, T2, rflags};
+            static const bool v1 = getenv("RU_MAMBA_V1") != nullptr;
+            if (v1) g_.dispatch("ru_mamba", {trunk, mamba_w_[blk][m], P_}, mp, MTL::Size(mp.nseq, 2, 1), MTL::Size(256, 1, 1));
+            else g_.dispatch(getenv("RU_MAMBA_V2") ? "ru_mamba2" : (getenv("RU_HALF_SCAN") ? "ru_mamba4" : "ru_mamba3"), {trunk, mamba_w_[blk][m], P_, zs_}, mp, MTL::Size(mp.nseq, 2, 1), MTL::Size(256, 1, 1));
             g_.barrier();
-            g_.dispatch("ru_ln_combine", {trunk, P_, wxs_[blk][m], bop_[blk][m], lnw_[blk][m], lnb_[blk][m]}, mp,
-                        MTL::Size(cdiv(rows, 8), 1, 1), MTL::Size(256, 1, 1));
+            if (v1) g_.dispatch("ru_ln_combine", {trunk, P_, wxs_[blk][m], bop_[blk][m], lnw_[blk][m], lnb_[blk][m]}, mp,
+                                MTL::Size(cdiv(rows, 8), 1, 1), MTL::Size(256, 1, 1));
+            else g_.dispatch("ru_ln_combine2", {trunk, P_, wxsT_[blk][m], bop_[blk][m], lnw_[blk][m], lnb_[blk][m]}, mp,
+                             MTL::Size(cdiv(rows, 8), 1, 1), MTL::Size(256, 1, 1));
             g_.barrier();
             if (blk == 0 && m == 0) stage("b0.time");
         }
@@ -254,7 +263,9 @@ double ReUse::enhance(const float *in, size_t n, std::vector<float> &out, double
         const size_t st = std::min(i * hl, last_start), en = std::min(st + chunk, n), valid = en - st;
         part.assign(in + st, in + en);
         if (valid <= RU_NFFT / 2) part.resize(RU_NFFT / 2 + 1, 0.0f);
-        gpu += forward(part.data(), uint32_t(part.size()), y);
+        const double gs = forward(part.data(), uint32_t(part.size()), y, debug_tap);
+        gpu += gs;
+        if (getenv("RU_CHUNK_TIMES")) fprintf(stderr, "chunk %zu: %.1f ms\n", i, gs * 1e3);
         for (size_t k = 0; k < valid; ++k) { acc[st + k] += y[k] * win[k]; ws[st + k] += win[k]; }
     }
     out.resize(n);

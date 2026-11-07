@@ -15,6 +15,7 @@ public:
     // whole signal with Hann-weighted overlap-add chunks; hop_portion 0.5 reproduces the Space
     double enhance(const float *in, size_t n, std::vector<float> &out, double hop_portion = 0.5);
 
+    std::function<void(const std::string &)> debug_tap;   // passed to forward() by enhance()
     uint32_t frames = 0, T2 = 0, F2 = 0;                         // STFT frames; trunk time/freq sizes
     Buf feat, trunk, amp, pha, audio_out;
     Buf map_in_, map_x_[4], dec_in_, dec_x_[4], up_, full_, frames_buf_, P_, part_, ss_;   // readable at tap points
@@ -31,7 +32,8 @@ private:
     Norm c1n_, c2n_;
     Dense enc_;
     Buf mamba_w_[30][2];                                         // [block][time, freq]: fw block then bw block
-    Buf wxs_[30][2], bop_[30][2], lnw_[30][2], lnb_[30][2];
+    Buf wxs_[30][2], wxsT_[30][2], bop_[30][2], lnw_[30][2], lnb_[30][2];
+    Buf zs_;
     Decoder mag_, pha_;
     uint32_t last_H_ = 0;
 };

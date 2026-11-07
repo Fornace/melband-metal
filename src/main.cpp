@@ -137,6 +137,13 @@ static int cmd_reuse_taps(const Args &a) {
             compare("stft.mag", taps.f32("stft.mag"), tmp.data(), tmp.size());
             for (uint32_t f = 0; f < RU_F; ++f) for (uint32_t t = 0; t < T; ++t) tmp[size_t(f) * T + t] = ru.feat.as<float>()[(size_t(t) * W + f) * 2 + 1];
             compare("stft.pha", taps.f32("stft.pha"), tmp.data(), tmp.size());
+            if (getenv("RU_TEACHER")) {   // feed the reference features downstream
+                const float *rm = taps.f32("stft.mag"), *rp = taps.f32("stft.pha");
+                for (uint32_t f = 0; f < RU_F; ++f) for (uint32_t t = 0; t < T; ++t) {
+                    ru.feat.as<float>()[(size_t(t) * W + f) * 2] = rm[size_t(f) * T + t];
+                    ru.feat.as<float>()[(size_t(t) * W + f) * 2 + 1] = rp[size_t(f) * T + t];
+                }
+            }
         } else if (name == "enc.conv1") compare_map("enc.conv1", taps.f32("enc.conv1"), ru.map_in_, H, W, W + 2, RU_HALO, 1);
         else if (name == "enc.dense") compare_map("enc.dense", taps.f32("enc.dense"), ru.map_x_[3], H, W, W + 2, RU_HALO, 1);
         else if (name == "enc" || name.rfind("block", 0) == 0 || name == "b0.time") {
@@ -252,6 +259,12 @@ static int cmd_restore(const Args &a) {
     std::vector<float> mono(L), out;
     for (size_t i = 0; i < L; ++i) mono[i] = w.channels == 1 ? w.data[i] : 0.70710678f * (w.data[i * w.channels] + w.data[i * w.channels + 1]);
     if (getenv("MELBAND_PROFILE")) { std::vector<float> tmp; ru.enhance(mono.data(), std::min(L, size_t(ReUse::kChunk)), tmp, a.hop); g.profile = true; }
+    if (getenv("RU_NANCHECK")) ru.debug_tap = [&](const std::string &name) {
+        auto bad = [](const Buf &b, size_t n, bool half_t) { size_t k = 0; for (size_t i = 0; i < n; ++i) { float v = half_t ? float(b.as<_Float16>()[i]) : b.as<float>()[i]; if (!std::isfinite(v)) ++k; } return k; };
+        const size_t nt = size_t(ru.T2) * ru.F2 * 64;
+        fprintf(stderr, "  %-10s feat %zu map_in %zu trunk %zu amp %zu pha %zu\n", name.c_str(), bad(ru.feat, ru.feat.size / 4, false),
+                bad(ru.map_in_, ru.map_in_.size / 2, true), bad(ru.trunk, nt, false), bad(ru.amp, size_t(ru.frames) * RU_F, false), bad(ru.pha, size_t(ru.frames) * RU_F, false));
+    };
     double gpu = ru.enhance(mono.data(), L, out, a.hop);
     if (g.profile) {
         double tot = 0; std::vector<std::pair<double, std::string>> v;
@@ -268,6 +281,57 @@ static int cmd_restore(const Args &a) {
     return 0;
 }
 
+// kim (stereo, audio-separator settings) -> mono 0.70710678 * (L + R) -> RE-USE-laughter; one process, weights resident
+static int cmd_clean(const Args &a) {
+    auto t0 = std::chrono::steady_clock::now();
+    Gpu g(a.metallib);
+    Kim kim(g, a.weights);
+    ReUse ru(g, a.reuse_weights);
+    auto t1 = std::chrono::steady_clock::now();
+    Wav w = read_wav(a.pos.at(1));
+    if (w.rate != 44100) { fprintf(stderr, "expected 44100 Hz\n"); return 1; }
+    const size_t L = w.frames();
+    std::vector<float> mix(2 * L);
+    for (size_t i = 0; i < L; ++i) { mix[i] = w.data[i * w.channels]; mix[L + i] = w.data[i * w.channels + (w.channels > 1 ? 1 : 0)]; }
+    float peak = 0;
+    for (float v : mix) peak = std::max(peak, std::fabs(v));
+    if (peak > 0.9f) for (float &v : mix) v *= 0.9f / peak;
+    const size_t C = Kim::kChunk;
+    std::vector<size_t> starts;
+    for (size_t off = 0; off < L; off += C) { if (off + C >= L) { const size_t tail = L > C ? L - C : 0; if (starts.empty() || starts.back() != tail) starts.push_back(tail); break; } starts.push_back(off); }
+    std::vector<double> win(C), res(2 * L, 0.0), cnt(L, 0.0);
+    for (size_t i = 0; i < C; ++i) win[i] = 0.54 - 0.46 * std::cos(2.0 * M_PI * double(i) / double(C - 1));
+    std::vector<float> part, out;
+    for (size_t st : starts) {
+        const size_t len = std::min(C, L - st);
+        part.resize(2 * len);
+        std::memcpy(part.data(), &mix[st], len * 4);
+        std::memcpy(part.data() + len, &mix[L + st], len * 4);
+        kim.forward(part.data(), uint32_t(len), out);
+        const size_t olen = kim.out_len, safe = std::min({len, olen, C});
+        for (size_t i = 0; i < safe; ++i) { res[st + i] += out[i] * win[i]; res[L + st + i] += out[olen + i] * win[i]; cnt[st + i] += win[i]; }
+    }
+    std::vector<float> mono(L);
+    float vpeak = 0;
+    for (size_t i = 0; i < L; ++i) {
+        const double c = std::max(cnt[i], 1e-10);
+        const float l = float(res[i] / c), r = float(res[L + i] / c);
+        vpeak = std::max({vpeak, std::fabs(l), std::fabs(r)});
+        mono[i] = 0.70710678f * (l + r);
+    }
+    if (vpeak > 0.9f) for (float &v : mono) v *= 0.9f / vpeak;
+    auto t2 = std::chrono::steady_clock::now();
+    std::vector<float> y;
+    ru.enhance(mono.data(), L, y, a.hop);
+    Wav o; o.rate = 44100; o.channels = 1; o.data = y;
+    write_wav(a.pos.at(2), o);
+    auto t3 = std::chrono::steady_clock::now();
+    const double amin = L / 44100.0 / 60.0, d = [](auto x, auto y) { return std::chrono::duration<double>(y - x).count(); }(t0, t3);
+    fprintf(stderr, "clean: %.1f s audio, load %.2f s, kim %.2f s, reuse %.2f s (hop %.2f), total %.2f s, %.2f s per audio minute\n", L / 44100.0,
+            std::chrono::duration<double>(t1 - t0).count(), std::chrono::duration<double>(t2 - t1).count(), std::chrono::duration<double>(t3 - t2).count(), a.hop, d, d / amin);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     NS::AutoreleasePool *pool = NS::AutoreleasePool::alloc()->init();
     int rc = 2;
@@ -279,6 +343,7 @@ int main(int argc, char **argv) {
         else if (a.pos[0] == "profile" && a.pos.size() == 2) rc = cmd_profile(a);
         else if (a.pos[0] == "reuse-taps" && a.pos.size() == 2) rc = cmd_reuse_taps(a);
         else if (a.pos[0] == "restore" && a.pos.size() == 3) rc = cmd_restore(a);
+        else if (a.pos[0] == "clean" && a.pos.size() == 3) rc = cmd_clean(a);
         else fprintf(stderr, "bad arguments\n");
     } catch (const std::exception &e) {
         fprintf(stderr, "melband: %s\n", e.what());
