@@ -231,6 +231,74 @@ GEMM("gemm_resid", EPI_RESID, false)
 GEMM("gemm_resid_bias", EPI_RESID, true)
 GEMM("gemm_f32_bias", EPI_F32, true)
 
+
+// residual GEMM with library-ordered cooperative load/store: C(float) += A * B (+ bias)
+template <bool BIAS>
+kernel void gemm_resid_ls(device half *A [[buffer(0)]], device half *B [[buffer(1)]], device float *C [[buffer(2)]],
+                          device const float *bias [[buffer(3)]], device const GroupEntry *groups [[buffer(4)]],
+                          constant GemmP &p [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]]) {
+    const GroupEntry ge = groups[tg.z];
+    const int N = int(ge.N), c0 = int(tg.x) * 128, r0 = int(tg.y) * 64;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A + ge.a_off, dextents<int32_t, 2>(p.K, p.M), array<int32_t, 2>{1, int(p.lda)});
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tB(B + ge.b_off, dextents<int32_t, 2>(N, p.K), array<int32_t, 2>{1, int(ge.ldb)});
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tC(C + ge.c_off, dextents<int32_t, 2>(N, p.M), array<int32_t, 2>{1, int(ge.ldc)});
+    constexpr auto d = matmul2d_descriptor(64, 128, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<d, execution_simdgroups<4>> op;
+    auto mA = tA.slice(0, r0);
+    auto mB = tB.slice(c0, 0);
+    auto mC = tC.slice(c0, r0);
+    auto cT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+    cT.load(mC);
+    if (BIAS) {
+        #pragma unroll
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (!cT.is_valid_element(i)) continue;
+            auto idx = cT.get_multidimensional_index(i);
+            cT[i] += bias[ge.bias_off + c0 + idx[0]];
+        }
+    }
+    op.run(mA, mB, cT);
+    cT.store(mC);
+}
+template [[host_name("gemm_resid_ls")]] kernel void gemm_resid_ls<false>(device half *, device half *, device float *, device const float *, device const GroupEntry *, constant GemmP &, uint3);
+template [[host_name("gemm_resid_bias_ls")]] kernel void gemm_resid_ls<true>(device half *, device half *, device float *, device const float *, device const GroupEntry *, constant GemmP &, uint3);
+
+
+// fp16-output GEMMs with library stores: plain (direct op into fp16) and bias + GELU (epilogue in place, then store)
+template <int EPI>
+kernel void gemm_h_ls(device half *A [[buffer(0)]], device half *B [[buffer(1)]], device half *C [[buffer(2)]],
+                      device const float *bias [[buffer(3)]], device const GroupEntry *groups [[buffer(4)]],
+                      constant GemmP &p [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]]) {
+    const GroupEntry ge = groups[tg.z];
+    const int N = int(ge.N), c0 = int(tg.x) * 128, r0 = int(tg.y) * 64;
+    if (c0 >= N) return;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A + ge.a_off, dextents<int32_t, 2>(p.K, p.M), array<int32_t, 2>{1, int(p.lda)});
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tB(B + ge.b_off, dextents<int32_t, 2>(N, p.K), array<int32_t, 2>{1, int(ge.ldb)});
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tC(C + ge.c_off, dextents<int32_t, 2>(N, p.M), array<int32_t, 2>{1, int(ge.ldc)});
+    constexpr auto d = matmul2d_descriptor(64, 128, static_cast<int>(dynamic_extent));
+    matmul2d<d, execution_simdgroups<4>> op;
+    auto mA = tA.slice(0, r0);
+    auto mB = tB.slice(c0, 0);
+    auto mC = tC.slice(c0, r0);
+    if (EPI == EPI_HALF) { op.run(mA, mB, mC); return; }
+    auto cT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+    auto hT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), half>();
+    op.run(mA, mB, cT);
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (!cT.is_valid_element(i)) continue;
+        auto idx = cT.get_multidimensional_index(i);
+        float v = cT[i] + bias[ge.bias_off + c0 + idx[0]];
+        if (EPI == EPI_GELU) v = 0.5f * v * (1.0f + erf_as(v * 0.70710678118654752f));
+        else if (EPI == EPI_TANH) v = precise::tanh(v);
+        hT[i] = half(v);
+    }
+    hT.store(mC);
+}
+template [[host_name("gemm_half_ls")]] kernel void gemm_h_ls<EPI_HALF>(device half *, device half *, device half *, device const float *, device const GroupEntry *, constant GemmP &, uint3);
+template [[host_name("gemm_gelu_ls")]] kernel void gemm_h_ls<EPI_GELU>(device half *, device half *, device half *, device const float *, device const GroupEntry *, constant GemmP &, uint3);
+template [[host_name("gemm_tanh_ls")]] kernel void gemm_h_ls<EPI_TANH>(device half *, device half *, device half *, device const float *, device const GroupEntry *, constant GemmP &, uint3);
+
 // ---------------------------------------------------------------- attention: rotary + flash softmax + head gates
 // Fragment layout of a 16x32 matmul2d destination on one simdgroup (validated in search-replay h3-attention-768):
 // element i = f*8 + r*4 + j sits at row fm + r*8, column fn + f*16 + j.

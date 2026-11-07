@@ -3,15 +3,18 @@
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <dispatch/dispatch.h>
 
 namespace {
 uint16_t f2h(float f) { _Float16 x = (_Float16)f; uint16_t h; std::memcpy(&h, &x, 2); return h; }
 uint32_t cdiv(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 
-// W [N][K] fp32 (PyTorch Linear) -> dst [K][N] fp16
+// W [N][K] fp32 (PyTorch Linear) -> dst [K][N] fp16, 64x64 tiles for cache locality
 void put_t_half(uint16_t *dst, const float *W, size_t N, size_t K) {
-    for (size_t n = 0; n < N; ++n)
-        for (size_t k = 0; k < K; ++k) dst[k * N + n] = f2h(W[n * K + k]);
+    for (size_t n0 = 0; n0 < N; n0 += 64)
+        for (size_t k0 = 0; k0 < K; k0 += 64)
+            for (size_t n = n0; n < std::min(N, n0 + 64); ++n)
+                for (size_t k = k0; k < std::min(K, k0 + 64); ++k) dst[k * N + n] = f2h(W[n * K + k]);
 }
 void put_scaled(float *dst, const float *src, size_t n, float s) { for (size_t i = 0; i < n; ++i) dst[i] = src[i] * s; }
 }  // namespace
@@ -113,7 +116,11 @@ Kim::Kim(Gpu &g, const std::string &path) : g_(g) {
     m_b2_ = g.alloc(size_t(MB_BANDS) * MB_FF * 4);
     m_w3_ = g.alloc(size_t(MB_FF) * 2 * total_in * 2);
     m_b3_ = g.alloc(size_t(2) * total_in * 4);
-    for (int b = 0; b < MB_BANDS; ++b) {
+    for (int b = 0; b < MB_BANDS; ++b) m3_maxN_ = std::max(m3_maxN_, 8 * band_nf[b]);
+    const SafeTensors *wp = &w;   // blocks copy captured C++ objects; the copy's destructor would unmap
+    dispatch_apply(MB_BANDS, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t bi) {
+        const int b = int(bi);
+        const SafeTensors &w = *wp;
         const std::string pre = "mask_estimators.0.to_freqs." + std::to_string(b) + ".0.";
         const uint32_t n3 = 8 * band_nf[b];
         put_t_half(m_w1_.as<uint16_t>() + size_t(b) * MB_DIM * MB_FF, w.f32(pre + "0.weight", MB_FF * MB_DIM), MB_FF, MB_DIM);
@@ -122,8 +129,7 @@ Kim::Kim(Gpu &g, const std::string &path) : g_(g) {
         std::memcpy(m_b2_.as<float>() + b * MB_FF, w.f32(pre + "2.bias", MB_FF), MB_FF * 4);
         put_t_half(m_w3_.as<uint16_t>() + size_t(MB_FF) * 2 * band_off[b], w.f32(pre + "4.weight", int64_t(n3) * MB_FF), n3, MB_FF);
         std::memcpy(m_b3_.as<float>() + 2 * band_off[b], w.f32(pre + "4.bias", n3), n3 * 4);
-        m3_maxN_ = std::max(m3_maxN_, n3);
-    }
+    });
     // per-frequency mask sources (at most 2 bands per frequency)
     ftab_ = g.alloc(MB_FREQS * 2 * 8);
     int32_t *ft = ftab_.as<int32_t>();
@@ -203,7 +209,7 @@ double Kim::forward(const float *in, uint32_t len, std::vector<float> &out, cons
         const bool time = (L % 2) == 0;
         g_.dispatch("rmsnorm_h", {x, ly.g_attn, xn_}, np, nrm, t128);
         g_.barrier();
-        g_.dispatch("gemm_half", {xn_, ly.wqkv, qkv_, ly.b1, grp_n1536_}, GemmP{rows, MB_DIM, MB_FF, MB_DIM, MB_FF, MB_FF, 0, 0, 0, 0},
+        g_.dispatch(getenv("KIM_OLD_H") ? "gemm_half" : "gemm_half_ls", {xn_, ly.wqkv, qkv_, ly.b1, grp_n1536_}, GemmP{rows, MB_DIM, MB_FF, MB_DIM, MB_FF, MB_FF, 0, 0, 0, 0},
                     MTL::Size(MB_FF / 128, cdiv(rows, 64), 1), t128);
         g_.dispatch("gates", {xn_, ly.wg, ly.bg, gate_}, GateP{rows}, nrm, t128);
         g_.barrier();
@@ -211,24 +217,24 @@ double Kim::forward(const float *in, uint32_t len, std::vector<float> &out, cons
         g_.dispatch("attention", {qkv_, gate_, time ? rope_time_ : rope_freq_, ao_}, ap,
                     MTL::Size(cdiv(ap.seq_len, 64), MB_HEADS, ap.num_seq), t128);
         g_.barrier();
-        g_.dispatch("gemm_resid", {ao_, ly.wout, x, ly.b2, grp_n384_}, GemmP{rows, MB_INNER, MB_DIM, MB_INNER, MB_DIM, MB_DIM, 0, 0, 0, 0},
+        g_.dispatch(getenv("KIM_OLD_RESID") ? "gemm_resid" : "gemm_resid_ls", {ao_, ly.wout, x, ly.b2, grp_n384_}, GemmP{rows, MB_INNER, MB_DIM, MB_INNER, MB_DIM, MB_DIM, 0, 0, 0, 0},
                     MTL::Size(MB_DIM / 128, cdiv(rows, 64), 1), t128);
         g_.barrier();
         g_.dispatch("rmsnorm_h", {x, ly.g_ff, xn_}, np, nrm, t128);
         g_.barrier();
-        g_.dispatch("gemm_gelu", {xn_, ly.w1, h_, ly.b1, grp_n1536_}, GemmP{rows, MB_DIM, MB_FF, MB_DIM, MB_FF, MB_FF, 0, 0, 0, 0},
+        g_.dispatch(getenv("KIM_OLD_H") ? "gemm_gelu" : "gemm_gelu_ls", {xn_, ly.w1, h_, ly.b1, grp_n1536_}, GemmP{rows, MB_DIM, MB_FF, MB_DIM, MB_FF, MB_FF, 0, 0, 0, 0},
                     MTL::Size(MB_FF / 128, cdiv(rows, 64), 1), t128);
         g_.barrier();
-        g_.dispatch("gemm_resid_bias", {h_, ly.w2, x, ly.b2, grp_n384_}, GemmP{rows, MB_FF, MB_DIM, MB_FF, MB_DIM, MB_DIM, 0, 0, 0, 0},
+        g_.dispatch(getenv("KIM_OLD_RESID") ? "gemm_resid_bias" : "gemm_resid_bias_ls", {h_, ly.w2, x, ly.b2, grp_n384_}, GemmP{rows, MB_FF, MB_DIM, MB_FF, MB_DIM, MB_DIM, 0, 0, 0, 0},
                     MTL::Size(MB_DIM / 128, cdiv(rows, 64), 1), t128);
         g_.barrier();
         g_.dispatch(L < 11 ? "rmsnorm_f" : "rmsnorm_fh", {x, ly.g_out, xh_}, np, nrm, t128);
         stage((std::string("layer") + std::to_string(L / 2) + (time ? ".time" : ".freq")).c_str());
     }
-    g_.dispatch("gemm_tanh", {xh_, m_w1_, h1_, m_b1_, grp_m1_}, GemmP{frames, MB_DIM, MB_FF, MB_BANDS * MB_DIM, 0, 0, 0, 0, 0, 0},
+    g_.dispatch(getenv("KIM_OLD_H") ? "gemm_tanh" : "gemm_tanh_ls", {xh_, m_w1_, h1_, m_b1_, grp_m1_}, GemmP{frames, MB_DIM, MB_FF, MB_BANDS * MB_DIM, 0, 0, 0, 0, 0, 0},
                 MTL::Size(MB_FF / 128, cdiv(frames, 64), MB_BANDS), t128);
     g_.barrier();
-    g_.dispatch("gemm_tanh", {h1_, m_w2_, h2_, m_b2_, grp_m2_}, GemmP{frames, MB_FF, MB_FF, MB_FF, 0, 0, 0, 0, 0, 0},
+    g_.dispatch(getenv("KIM_OLD_H") ? "gemm_tanh" : "gemm_tanh_ls", {h1_, m_w2_, h2_, m_b2_, grp_m2_}, GemmP{frames, MB_FF, MB_FF, MB_FF, 0, 0, 0, 0, 0, 0},
                 MTL::Size(MB_FF / 128, cdiv(frames, 64), MB_BANDS), t128);
     g_.barrier();
     g_.dispatch("gemm_f32_bias", {h2_, m_w3_, pglu, m_b3_, grp_m3_}, GemmP{frames, MB_FF, 0, MB_FF, 0, 0, 0, 0, 0, 0},
