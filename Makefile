@@ -1,5 +1,5 @@
 CXX       := clang++
-METALCPP  ?= $(HOME)/works/reference/metal-cpp-macOS27.0.1
+METALCPP  ?= third_party/metal-cpp
 CXXFLAGS  ?= -std=c++20 -O3 -Wall -Wextra -Wno-unused-parameter
 CPPFLAGS  := -isystem $(METALCPP) -Isrc
 LDLIBS    := -framework Metal -framework Foundation -framework QuartzCore -framework Accelerate
