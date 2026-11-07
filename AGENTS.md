@@ -17,5 +17,5 @@ measurements and rejected experiments: `HANDOFF.md`.
 | Local install | `~/Models/kim-vocals-current` via `~/works/repos/mac-models/install.sh kim-vocals` |
 | Release staging copy | `~/works/artifacts/fornace-audio-releases/kim-vocals-20261107` |
 | Source checkpoint | UVR public `vocals_mel_band_roformer.ckpt`, SHA-256 87201f4d…7559e (audio-separator 0.48.0) |
-| Team skill | `kim-vocals` (`soffio://skills/team/fornace/kim-vocals`) |
+| Team skill | `fornace-speech` (`soffio://skills/team/fornace/fornace-speech`), covering the four family tools |
 | Restoration companion | `~/works/repos/reuse-metal` |
