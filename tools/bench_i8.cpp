@@ -1,5 +1,5 @@
 // int8 and relaxed fp16 matmul2d throughput on kim's largest projection shapes.
-#include "../src/gpu.h"
+#include "../host/gpu.h"
 #include <cstdio>
 #include <string>
 struct GemmP { uint32_t M, N, K, lda, ldb, ldc; };

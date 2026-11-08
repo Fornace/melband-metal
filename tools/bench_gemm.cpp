@@ -1,5 +1,5 @@
 // GEMM probe: TFLOP/s of matmul2d variants on kim's projection shapes, plus a sampled correctness check.
-#include "../src/gpu.h"
+#include "../host/gpu.h"
 #include <cmath>
 #include <cstdio>
 #include <random>

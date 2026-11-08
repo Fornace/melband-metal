@@ -73,7 +73,7 @@ python3 tools/parity_dev.py              # end to end vs audio-separator outputs
 | `kernels/melband.metal` | all kernels (MSL 4.1) |
 | `src/kim.cpp` | weight preparation and the per-chunk dispatch sequence |
 | `src/main.cpp` | CLI: chunking, normalisation, WAV I/O |
-| `src/gpu.cpp` | Metal 4 host: MTL4 queue, residency set, argument table, parameter ring |
+| `host/` | shared host files, git subtree of `Fornace/metal-audio-host`: Metal 4 runtime (MTL4 queue, residency set, argument table, parameter ring), mmap safetensors, WAV I/O |
 | `tools/` | reference export, parity and GEMM probes |
 | `third_party/metal-cpp` | Apple metal-cpp (macOS 27.0.1), Apache-2.0 |
 

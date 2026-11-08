@@ -1,4 +1,4 @@
-#include "../src/gpu.h"
+#include "../host/gpu.h"
 #include <cstdio>
 #include <string>
 struct GemmP { uint32_t M, N, K, lda, ldb, ldc; };
