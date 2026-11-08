@@ -40,8 +40,7 @@ static Args parse(int argc, char **argv) {
     Args a;
     const char *env = getenv("MELBAND_WEIGHTS");
     a.weights = first_readable({env ? env : "", exe_dir() + "/../models/weights.safetensors",
-                                home() + "/Models/kim-vocals-current/models/weights.safetensors",
-                                home() + "/Models/kim-melband-vocals/weights.safetensors"});
+                                home() + "/Models/kim-vocals-current/models/weights.safetensors"});
     a.metallib = exe_dir() + "/melband.metallib";
     for (int i = 1; i < argc; ++i) {
         std::string s = argv[i];
