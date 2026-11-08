@@ -181,59 +181,6 @@ kernel void rmsnorm_chain(device float *x [[buffer(0)]], device const float *g_o
 }
 
 
-// residual add fused into the norms: x += d (fp16 increment); then MODE 0: y = norm(x) * g (fp16)
-// MODE 1: x = norm(x) * g (in place) and y = norm(x) * g2 (fp16)   MODE 2: x = norm(x) * g and y = x (fp16)
-template <int MODE>
-kernel void rmsnorm_add(device float *x [[buffer(0)]], device const half *dlt [[buffer(1)]], device const float *g [[buffer(2)]],
-                        device const float *g2 [[buffer(3)]], device half *y [[buffer(4)]], constant NormP &p [[buffer(5)]],
-                        uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    const uint row = tg * 4 + sg;
-    if (row >= p.rows) return;
-    device float4 *xr = (device float4 *)(x + ulong(row) * MB_DIM);
-    device const half4 *dr = (device const half4 *)(dlt + ulong(row) * MB_DIM);
-    float4 v[3];
-    float ss = 0.0f;
-    for (uint i = 0; i < 3; ++i) { v[i] = xr[lane + 32 * i] + float4(dr[lane + 32 * i]); ss += dot(v[i], v[i]); }
-    const float inv = 1.0f / max(sqrt(simd_sum(ss)), p.eps);
-    device const float4 *gr = (device const float4 *)g;
-    device half4 *yr = (device half4 *)(y + ulong(row) * MB_DIM);
-    if (MODE == 0) {
-        for (uint i = 0; i < 3; ++i) { xr[lane + 32 * i] = v[i]; yr[lane + 32 * i] = half4(v[i] * inv * gr[lane + 32 * i]); }
-        return;
-    }
-    float ss2 = 0.0f;
-    for (uint i = 0; i < 3; ++i) { v[i] = v[i] * inv * gr[lane + 32 * i]; xr[lane + 32 * i] = v[i]; ss2 += dot(v[i], v[i]); }
-    if (MODE == 2) { for (uint i = 0; i < 3; ++i) yr[lane + 32 * i] = half4(v[i]); return; }
-    const float inv2 = 1.0f / max(sqrt(simd_sum(ss2)), p.eps);
-    device const float4 *g2r = (device const float4 *)g2;
-    for (uint i = 0; i < 3; ++i) yr[lane + 32 * i] = half4(v[i] * inv2 * g2r[lane + 32 * i]);
-}
-template [[host_name("rmsnorm_add_h")]] kernel void rmsnorm_add<0>(device float *, device const half *, device const float *, device const float *, device half *, constant NormP &, uint, uint, uint);
-template [[host_name("rmsnorm_add_chain")]] kernel void rmsnorm_add<1>(device float *, device const half *, device const float *, device const float *, device half *, constant NormP &, uint, uint, uint);
-template [[host_name("rmsnorm_add_fh")]] kernel void rmsnorm_add<2>(device float *, device const half *, device const float *, device const float *, device half *, constant NormP &, uint, uint, uint);
-
-// bias-only fp16 GEMM (library-loaded bias)
-kernel void gemm_bias_h(device half *A [[buffer(0)]], device half *B [[buffer(1)]], device half *C [[buffer(2)]],
-                        device float *bias [[buffer(3)]], device const GroupEntry *groups [[buffer(4)]],
-                        constant GemmP &p [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]]) {
-    const GroupEntry ge = groups[tg.z];
-    const int N = int(ge.N), c0 = int(tg.x) * 128, r0 = int(tg.y) * 64;
-    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A + ge.a_off, dextents<int32_t, 2>(p.K, p.M), array<int32_t, 2>{1, int(p.lda)});
-    tensor<device half, dextents<int32_t, 2>, tensor_inline> tB(B + ge.b_off, dextents<int32_t, 2>(N, p.K), array<int32_t, 2>{1, int(ge.ldb)});
-    tensor<device float, dextents<int32_t, 2>, tensor_inline> tBias(bias + ge.bias_off, dextents<int32_t, 2>(N, p.M), array<int32_t, 2>{1, 0});
-    tensor<device half, dextents<int32_t, 2>, tensor_inline> tC(C + ge.c_off, dextents<int32_t, 2>(N, p.M), array<int32_t, 2>{1, int(ge.ldc)});
-    constexpr auto d = matmul2d_descriptor(64, 128, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<d, execution_simdgroups<4>> op;
-    auto mA = tA.slice(0, r0); auto mB = tB.slice(c0, 0); auto mBias = tBias.slice(c0, r0); auto mC = tC.slice(c0, r0);
-    auto cT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
-    auto hT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), half>();
-    cT.load(mBias);
-    op.run(mA, mB, cT);
-    #pragma unroll
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) hT[i] = half(cT[i]);
-    hT.store(mC);
-}
-
 // gates[row][h] = sigmoid(xn[row] . Wg[h] + bg[h])
 kernel void gates(device const half *xn [[buffer(0)]], device const float *wg [[buffer(1)]], device const float *bg [[buffer(2)]],
                   device float *out [[buffer(3)]], constant GateP &p [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
@@ -299,8 +246,6 @@ kernel void gemm(device half *A [[buffer(0)]], device half *B [[buffer(1)]], dev
 #define GEMM(NAME, EPI, BIAS) template [[host_name(NAME)]] kernel void gemm<EPI, BIAS>(device half *, device half *, device void *, \
     device const float *, device const GroupEntry *, constant GemmP &, uint3);
 GEMM("gemm_half", EPI_HALF, false)
-GEMM("gemm_gelu", EPI_GELU, true)
-GEMM("gemm_tanh", EPI_TANH, true)
 GEMM("gemm_resid", EPI_RESID, false)
 GEMM("gemm_resid_bias", EPI_RESID, true)
 GEMM("gemm_f32_bias", EPI_F32, true)
@@ -371,7 +316,6 @@ kernel void gemm_h_ls(device half *A [[buffer(0)]], device half *B [[buffer(1)]]
 }
 template [[host_name("gemm_half_ls")]] kernel void gemm_h_ls<EPI_HALF>(device half *, device half *, device half *, device const float *, device const GroupEntry *, constant GemmP &, uint3);
 template [[host_name("gemm_gelu_ls")]] kernel void gemm_h_ls<EPI_GELU>(device half *, device half *, device half *, device const float *, device const GroupEntry *, constant GemmP &, uint3);
-template [[host_name("gemm_tanh_ls")]] kernel void gemm_h_ls<EPI_TANH>(device half *, device half *, device half *, device const float *, device const GroupEntry *, constant GemmP &, uint3);
 
 
 // GEMM epilogues with a library-loaded bias (row-broadcast view, stride 0) so the per-element loop has no index math
@@ -591,7 +535,6 @@ kernel void attention(device const half *qkv [[buffer(0)]], device const float *
 }
 
 template [[host_name("attention")]] kernel void attention<0, 4>(device const half *, device const float *, device const float2 *, device half *, constant AttnP &, uint3, ushort, ushort, ushort);
-template [[host_name("attention_w8")]] kernel void attention<0, 8>(device const half *, device const float *, device const float2 *, device half *, constant AttnP &, uint3, ushort, ushort, ushort);
 template [[host_name("attention_freq")]] kernel void attention<1, 4>(device const half *, device const float *, device const float2 *, device half *, constant AttnP &, uint3, ushort, ushort, ushort);
 
 // ---------------------------------------------------------------- masks: GLU, average over bands, apply to the STFT

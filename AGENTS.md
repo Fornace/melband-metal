@@ -6,7 +6,8 @@ measurements and rejected experiments: `HANDOFF.md`.
 - Build: `make` (Xcode 27, macOS 27+). Parity before any kernel change lands: `build/melband taps TAPS` (output >= 79.9
   dB vs PyTorch fp32) and `tools/parity_dev.py` (>= 60 dB vs audio-separator on the 40 dev clips).
 - Benchmarks under `fornace-gpu-lock run`, A/B interleaved, 10-run min/median (`build/melband profile TAPS`).
-- Exact-only: changes that lower parity stay opt-in behind an environment variable (owner, 2026-11-07).
+- Exact-only: a change that lowers parity never becomes the default (owner, 2026-11-07). One dispatch path: a rejected
+  variant is deleted, not kept behind an environment variable; git history keeps it.
 
 ## Homes
 

@@ -130,7 +130,7 @@ No int8 / half-scan defaults; anything that loses parity stays opt-in. Checkpoin
   load/store epilogues (library-ordered residual RMW and fp16 stores), bias via library load (row-broadcast stride-0
   view) for GELU/tanh, gates folded into QKV (N 1544, sigmoid in the attention store), fused out/in RMSNorm chain,
   attention K/V staging 8 halves per thread (time attention 26 -> 22.5 ms), parallel tiled weight prep (load
-  0.5 -> 0.15 s). Rejected: fp16 residual increments folded into the norms (-0.7 ms, -0.3 dB; KIM_FUSED_RESID),
+  0.5 -> 0.15 s). Rejected and deleted: fp16 residual increments folded into the norms (-0.7 ms, -0.3 dB),
   128-query attention tiles (no gain).
 - RE-USE: hop 0.5 4.59 -> 4.47 s/min (single chunk ~300 ms; sustained ~370 ms, thermal). Wins: fused
   bidirectional Mamba with in-epilogue LN (`ru_mamba5`, 265 -> 251 ms per chunk), parallel IN finaliser. Rejected:
