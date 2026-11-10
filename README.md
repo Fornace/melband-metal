@@ -19,7 +19,7 @@ effects before ASR, TTS or voice cloning. For clean speech after separation, cha
 On a Fornace Mac, through the model registry (binary, metallib and weights, BLAKE3-verified):
 
 ```bash
-cd ~/works/repos/mac-models && ./install.sh kim-vocals
+cd ~/works/repos/fornace-models && ./install.sh kim-vocals
 ~/Models/kim-vocals-current/bin/melband separate mix.wav vocals.wav
 ```
 
